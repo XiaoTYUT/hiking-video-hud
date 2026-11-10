@@ -1960,11 +1960,18 @@ class SegmentDialog(QDialog):
         glat0, glat1 = min(glats), max(glats)
 
         # 该 z 下覆盖可见 GCJ bbox 的瓦片范围
-        px0, py_top = _lonlat_to_webmerc_px(glon0, glat1, z_target)
-        px1, py_bot = _lonlat_to_webmerc_px(glon1, glat0, z_target)
-        tx0, tx1 = int(px0 // 256), int(px1 // 256)
-        ty0, ty1 = int(py_top // 256), int(py_bot // 256)
-        # 上限保护：异常大可见区域（如未 fitInView）不一次拉太多瓦片
+        def _tile_range(zz):
+            tx_a, ty_a = _lonlat_to_webmerc_px(glon0, glat1, zz)
+            tx_b, ty_b = _lonlat_to_webmerc_px(glon1, glat0, zz)
+            return (int(tx_a // 256), int(tx_b // 256),
+                    int(ty_a // 256), int(ty_b // 256))
+
+        tx0, tx1, ty0, ty1 = _tile_range(z_target)
+        # 瓦片预算保护：可见范围超出画布很多时（如长窄轨迹默认全览），
+        # 逐级降低 zoom 直到瓦片数在预算内；直接放弃会导致底图整块消失
+        while (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 and z_target > 3:
+            z_target -= 1
+            tx0, tx1, ty0, ty1 = _tile_range(z_target)
         if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64:
             return
 
@@ -2488,10 +2495,18 @@ class NodeEditorDialog(QDialog):
             glats.append(gla)
         glon0, glon1 = min(glons), max(glons)
         glat0, glat1 = min(glats), max(glats)
-        px0, py_top = _lonlat_to_webmerc_px(glon0, glat1, z_target)
-        px1, py_bot = _lonlat_to_webmerc_px(glon1, glat0, z_target)
-        tx0, tx1 = int(px0 // 256), int(px1 // 256)
-        ty0, ty1 = int(py_top // 256), int(py_bot // 256)
+        # 该 z 下覆盖可见 GCJ bbox 的瓦片范围
+        def _tile_range(zz):
+            tx_a, ty_a = _lonlat_to_webmerc_px(glon0, glat1, zz)
+            tx_b, ty_b = _lonlat_to_webmerc_px(glon1, glat0, zz)
+            return (int(tx_a // 256), int(tx_b // 256),
+                    int(ty_a // 256), int(ty_b // 256))
+
+        tx0, tx1, ty0, ty1 = _tile_range(z_target)
+        # 瓦片预算保护：逐级降低 zoom 直到瓦片数在预算内，避免底图整块消失
+        while (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 and z_target > 3:
+            z_target -= 1
+            tx0, tx1, ty0, ty1 = _tile_range(z_target)
         if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64:
             return
         for key, it in list(self._map_tiles.items()):
