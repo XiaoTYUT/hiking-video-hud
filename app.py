@@ -1244,7 +1244,11 @@ class SegmentView(QGraphicsView):
         ev.accept()
 
     def keyPressEvent(self, ev):
-        """上下左右方向键平移视图。"""
+        """上下左右方向键平移视图；按住 Shift 显示各点打点时间。"""
+        if ev.key() == Qt.Key_Shift and not ev.isAutoRepeat():
+            self.dlg.set_point_times_visible(True)
+            ev.accept()
+            return
         step = max(40, int(self.viewport().width() * 0.08))
         vstep = max(40, int(self.viewport().height() * 0.08))
         hb, vb = self.horizontalScrollBar(), self.verticalScrollBar()
@@ -1263,6 +1267,17 @@ class SegmentView(QGraphicsView):
         # 平移后可见区域改变，延迟刷新瓦片（防抖）
         self.dlg._tile_timer.start(150)
         ev.accept()
+
+    def keyReleaseEvent(self, ev):
+        if ev.key() == Qt.Key_Shift and not ev.isAutoRepeat():
+            self.dlg.set_point_times_visible(False)
+            ev.accept()
+            return
+        super().keyReleaseEvent(ev)
+
+    def focusOutEvent(self, ev):
+        self.dlg.set_point_times_visible(False)   # 失焦时收起标注
+        super().focusOutEvent(ev)
 
     def scrollContentsBy(self, dx, dy):
         """滚动条拖动时刷新瓦片（平移后可见区域改变）。"""
@@ -1615,6 +1630,80 @@ class TimeFrameEdit(QWidget):
         self.valueChanged.emit(self._frames)
 
 
+class _PointTimeOverlay(QGraphicsItem):
+    """按住 Shift 时在轨迹各点旁标注该点的打点时间。
+
+    只有放大到「相邻点平均屏幕间距 ≥ MIN_GAP_PX」才显示：地图缩小时
+    整条轨迹的点密密麻麻，标注会糊成一片，此时直接不画。
+    """
+
+    LABEL_PX = 11      # 标签字号（屏幕像素，不随画布缩放变化）
+    MIN_GAP_PX = 24    # 相邻点平均屏幕间距下限（低于此值视为放得不够大）
+
+    def __init__(self, dlg):
+        super().__init__()
+        self.dlg = dlg
+        self.setZValue(20)
+        # 不接收鼠标事件：不能挡住左键加分割点 / 右键删除
+        self.setAcceptedMouseButtons(Qt.NoButton)
+
+    def boundingRect(self):
+        r = self.dlg.renderer
+        return QRectF(0.0, 0.0, float(r.width), float(r.height))
+
+    def paint(self, painter, option, widget=None):
+        dlg = self.dlg
+        if not getattr(dlg, "_show_point_times", False):
+            return
+        r = dlg.renderer
+        pts = r.base_projected
+        if len(pts) < 2:
+            return
+        view = dlg.view
+        vp_rect = view.viewport().rect()
+        # 直接按屏幕像素排版：先算各点视口坐标（这样字号/避让都用真实像素）
+        vis = []
+        for i, (x, y) in enumerate(pts):
+            sp = view.mapFromScene(QPointF(x, y))
+            if vp_rect.contains(sp):
+                vis.append((i, float(sp.x()), float(sp.y())))
+        if len(vis) < 2:
+            return
+        # 放大不够时整体不显示（点太密，标注会互相盖住）
+        gap = sum(math.hypot(b[1] - a[1], b[2] - a[2])
+                  for a, b in zip(vis, vis[1:])) / (len(vis) - 1)
+        if gap < self.MIN_GAP_PX:
+            return
+
+        font = QFont("Microsoft YaHei")
+        font.setPixelSize(self.LABEL_PX)
+        painter.save()
+        painter.setWorldMatrixEnabled(False)   # 关闭缩放：用屏幕像素坐标绘制
+        painter.setFont(font)
+        fm = QFontMetrics(font)
+        drawn = []                             # 已画标签矩形，做简单避让
+        for i, sx, sy in vis:
+            s = max(0, int(round(r.cum_time[i])))
+            txt = f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+            w = float(fm.size(0, txt).width())
+            h = float(fm.height())
+            rect = QRectF(sx + 6.0, sy - h - 3.0, w + 6.0, h)
+            if any(rect.intersects(q) for q in drawn):
+                continue
+            drawn.append(rect)
+            # 锚点小圆点
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 230, 120, 230))
+            painter.drawEllipse(QPointF(sx, sy), 1.7, 1.7)
+            # 半透明黑底 + 时间文字
+            painter.setBrush(QColor(0, 0, 0, 170))
+            painter.drawRoundedRect(rect, 3.0, 3.0)
+            painter.setPen(QColor(255, 230, 120, 240))
+            painter.drawText(rect.adjusted(3.0, 1.0, 0.0, 0.0),
+                             Qt.AlignLeft | Qt.AlignVCenter, txt)
+        painter.restore()
+
+
 class SegmentDialog(QDialog):
     """分段视频设置：每段填写「截止时间（时:分:秒:帧）」，各段独立，互不联动。
 
@@ -1667,6 +1756,7 @@ class SegmentDialog(QDialog):
 
         # 动态瓦片地图状态（_build_map_layer 初始化）
         self._map_tiles = {}              # {(z, tx, ty): QGraphicsPixmapItem}
+        self._show_point_times = False     # 按住 Shift 时显示各点打点时间
         self._map_base_z = None           # 基准 zoom（按轨迹包围盒选）
         self._map_zoom_current = None     # 当前已渲染的 zoom
         self._map_gcj_offset = (0.0, 0.0) # GCJ-WGS 偏移（近似常数）
@@ -1677,6 +1767,7 @@ class SegmentDialog(QDialog):
 
         lay = QVBoxLayout(self)
         tip = QLabel("滚轮缩放 · 方向键（↑↓←→）平移 · 左键点击轨迹添加分割点 · 右键删除\n"
+                     "按住 Shift 显示各点打点时间（放大到足够倍数才会显示）\n"
                      "「截止时间」逐段独立填写（时:分:秒:帧），互不影响；"
                      "若前段截止时间 ≥ 后段，将标红并禁止保存")
         tip.setWordWrap(True)
@@ -1875,6 +1966,31 @@ class SegmentDialog(QDialog):
                             Qt.KeepAspectRatio)
         self._update_marker_scale()
         self._build_map_layer()          # 底图（z=-1，随视图缩放平移）
+        # 打点时间标注层（按住 Shift 才画，放大不足时自动不画）
+        self._point_time_overlay = _PointTimeOverlay(self)
+        self.scene.addItem(self._point_time_overlay)
+
+    def set_point_times_visible(self, on: bool):
+        """按住 Shift 显示 / 松开隐藏各点打点时间。"""
+        on = bool(on)
+        if on == self._show_point_times:
+            return
+        self._show_point_times = on
+        self.view.viewport().update()
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Shift and not ev.isAutoRepeat():
+            self.set_point_times_visible(True)
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
+
+    def keyReleaseEvent(self, ev):
+        if ev.key() == Qt.Key_Shift and not ev.isAutoRepeat():
+            self.set_point_times_visible(False)
+            ev.accept()
+            return
+        super().keyReleaseEvent(ev)
 
     def _update_marker_scale(self):
         """视图缩放时反向补偿标记（分割点/起终点），保持屏幕尺寸不变。"""
