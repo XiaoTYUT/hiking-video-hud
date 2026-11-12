@@ -78,6 +78,36 @@ def _settings_path() -> Path:
 
 SETTINGS_PATH = _settings_path()
 
+# 公共外观设置（样式/颜色/位置参数）：新建工程时沿用上次的配置，
+# 与工程本身无关的字段（KML 路径、时长、帧率、关键节点、分段）不参与继承
+STYLE_DEFAULTS_PATH = SETTINGS_PATH.with_name("style_defaults.json")
+_STYLE_EXCLUDED_KEYS = {
+    "version", "kml_path", "canvas", "duration", "fps",
+    "key_nodes", "segments", "use_segments",
+    "trajectory",   # 轨迹平移/缩放与具体轨迹的包围盒绑定，不继承
+}
+
+
+def load_style_defaults() -> dict:
+    """读取上次保存的公共外观设置；不存在或损坏时返回空 dict。"""
+    try:
+        data = json.loads(STYLE_DEFAULTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_style_defaults(project_data: dict) -> None:
+    """把当前工程数据里的公共外观设置存盘，供下次新建工程继承。"""
+    style = {k: v for k, v in project_data.items()
+             if k not in _STYLE_EXCLUDED_KEYS}
+    try:
+        STYLE_DEFAULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        STYLE_DEFAULTS_PATH.write_text(
+            json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass   # 写失败不影响主流程
+
 
 def _convert_legacy_global_to_project(old: dict) -> dict:
     """旧格式全局 settings（含渲染参数） → 新工程文件 dict。
@@ -4535,11 +4565,21 @@ class MainWindow(QMainWindow):
         path = path.strip()
         if not path:
             return
+        # 新建工程沿用上次的公共外观设置（颜色/样式/位置参数），
+        # 但关键节点、分段、时长帧率等与具体轨迹绑定的字段不继承
+        style = load_style_defaults()
+        self._loading = True
         try:
+            if style:
+                self._apply_state_to_gui(style)
             self._load_kml(Path(path))
+            if style:
+                self._apply_state_dict(style)
         except Exception as e:
             QMessageBox.critical(self, "错误", f"解析 KML 失败:\n{e}")
             return
+        finally:
+            self._loading = False
         self.current_project_path = None
         self._project_dirty = True
         self._update_title()
@@ -5638,6 +5678,9 @@ class MainWindow(QMainWindow):
                 pass   # 保存失败不阻止操作
         else:
             self._mark_dirty()
+        # 公共外观设置存档，供下次新建工程继承
+        if self.renderer is not None:
+            save_style_defaults(self._collect_project_data())
         # last_save_dir 跨工程共享，写回全局 settings
         self.settings["last_save_dir"] = self._last_save_dir
         save_global_settings(self.settings)
@@ -5652,6 +5695,9 @@ class MainWindow(QMainWindow):
         self.settings["last_save_dir"] = self._last_save_dir
         self.settings["default_canvas"] = [self._cw, self._ch]
         save_global_settings(self.settings)
+        # 公共外观设置存档，供下次新建工程继承
+        if self.renderer is not None:
+            save_style_defaults(self._collect_project_data())
         super().closeEvent(event)
 
 
