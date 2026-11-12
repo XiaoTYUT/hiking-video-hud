@@ -97,10 +97,15 @@ def load_style_defaults() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _style_payload(project_data: dict) -> dict:
+    """从工程数据里剔出与具体轨迹绑定的字段，只留公共外观设置。"""
+    return {k: v for k, v in project_data.items()
+            if k not in _STYLE_EXCLUDED_KEYS}
+
+
 def save_style_defaults(project_data: dict) -> None:
     """把当前工程数据里的公共外观设置存盘，供下次新建工程继承。"""
-    style = {k: v for k, v in project_data.items()
-             if k not in _STYLE_EXCLUDED_KEYS}
+    style = _style_payload(project_data)
     try:
         STYLE_DEFAULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         STYLE_DEFAULTS_PATH.write_text(
@@ -4568,6 +4573,9 @@ class MainWindow(QMainWindow):
         # 新建工程沿用上次的公共外观设置（颜色/样式/位置参数），
         # 但关键节点、分段、时长帧率等与具体轨迹绑定的字段不继承
         style = load_style_defaults()
+        if not style and self.renderer is not None:
+            # 首次使用（还没有存档）：直接沿用当前会话的公共外观设置
+            style = _style_payload(self._collect_project_data())
         self._loading = True
         try:
             if style:
