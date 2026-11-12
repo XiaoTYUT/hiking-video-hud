@@ -247,11 +247,13 @@ def load_project(path: Path) -> dict:
 
 
 def save_project(path: Path, data: dict) -> None:
-    """写入 .kmlproj 工程文件。"""
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(
-        json.dumps(data, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+    """写入 .kmlproj 工程文件（先写临时文件再替换，避免中途失败写出空文件）。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    os.replace(tmp, path)
 
 
 # 兼容旧调用名（部分位置仍用 self.settings = load_settings()）
@@ -3664,6 +3666,16 @@ class MainWindow(QMainWindow):
         self.spin_duration = QSpinBox()
         self.spin_duration.setRange(1, 3600); self.spin_duration.setValue(_num(self.settings, "duration", 20))
         self.spin_duration.setSuffix(" s")
+        # 10× 自动：时长 = 轨迹总时长 ÷ 10，保证「视频进度 × 10 = 画面实际耗时」
+        self.chk_auto_duration = QCheckBox("10× 自动")
+        self.chk_auto_duration.setToolTip(
+            "勾选后时长自动取「轨迹总时长 ÷ 10」\n"
+            "这样视频第 1 秒对应轨迹 10 秒，严格 1:10\n"
+            "（不勾选时手动指定时长，压缩倍数可能不是整数）")
+        self.chk_auto_duration.setChecked(
+            bool(self.settings.get("auto_duration", True)))
+        self.chk_auto_duration.toggled.connect(self._on_auto_duration_toggled)
+        self.spin_duration.setEnabled(not self.chk_auto_duration.isChecked())
         self.spin_fps = QSpinBox()
         self.spin_fps.setRange(1, 60); self.spin_fps.setValue(_num(self.settings, "fps", 2))
         self.spin_fps.setSuffix(" fps")
@@ -3720,7 +3732,12 @@ class MainWindow(QMainWindow):
         seg_row.addWidget(self.lbl_seg_status, 1)
         _seg_w = QWidget(); _seg_w.setLayout(seg_row)
         pf.addRow("生成方式", _seg_w)
-        pf.addRow("时长", self.spin_duration)
+        dur_row = QHBoxLayout()
+        dur_row.setContentsMargins(0, 0, 0, 0)
+        dur_row.addWidget(self.spin_duration, 1)
+        dur_row.addWidget(self.chk_auto_duration)
+        _dur_w = QWidget(); _dur_w.setLayout(dur_row)
+        pf.addRow("时长", _dur_w)
         pf.addRow("帧率", self.spin_fps)
         pf.addRow("输出倍率", self.combo_render_scale)
         pf.addRow("输出尺寸", self.lbl_out_size)
@@ -3773,6 +3790,33 @@ class MainWindow(QMainWindow):
                 "导入剪辑软件放大后容易发虚/发淡，建议把「输出倍率」调到 ≥2×")
         else:
             self.lbl_out_size.setToolTip("")
+
+    def _auto_duration_seconds(self) -> int:
+        """10× 自动时长：轨迹总时长（when 轴）÷ 10，向下取整到秒。"""
+        if self.renderer is None:
+            return 0
+        span = float(getattr(self.renderer, "when_span_s", 0.0) or 0.0)
+        if span <= 0:
+            return 0
+        return max(1, min(3600, int(round(span / 10.0))))
+
+    def _apply_auto_duration(self):
+        """勾选「10× 自动」时，把时长同步为 轨迹总时长 ÷ 10。"""
+        if not self.chk_auto_duration.isChecked():
+            return
+        d = self._auto_duration_seconds()
+        if d <= 0 or d == self.spin_duration.value():
+            return
+        self.spin_duration.blockSignals(True)
+        self.spin_duration.setValue(d)
+        self.spin_duration.blockSignals(False)
+        self._update_frames_label()
+
+    def _on_auto_duration_toggled(self, on: bool):
+        self.spin_duration.setEnabled(not on)
+        self.settings["auto_duration"] = bool(on)
+        save_global_settings(self.settings)
+        self._apply_auto_duration()
 
     def _on_seg_mode_changed(self):
         """生成方式切换：整段/分段；分段数据始终保留，不删除。"""
@@ -5332,6 +5376,8 @@ class MainWindow(QMainWindow):
             f"爬升: {self.renderer.cum_ascent[-1]:.1f} m  |  "
             f"时长: {format_duration(self.renderer.total_active_s)}"
         )
+        # 勾了「10× 自动」时，按新轨迹总时长刷新输出时长
+        self._apply_auto_duration()
 
     def on_reset_layout(self):
         if self.current_kml_path is None:
@@ -5431,6 +5477,8 @@ class MainWindow(QMainWindow):
     def on_render(self):
         if self.renderer is None:
             return
+        # 勾了「10× 自动」时，渲染前再按当前轨迹校准一次时长
+        self._apply_auto_duration()
         # 渲染前边界检查：超出画布的内容会被裁掉，提前提醒并可一键适配
         if not self._check_and_fix_bounds():
             return
