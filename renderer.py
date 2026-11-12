@@ -204,23 +204,18 @@ def parse_kml(kml_path: Path) -> tuple[List[Point], dict]:
             total_active_s = max(0, (end_ms - begin_ms) / 1000.0 - pause_s)
         rel_times = list(np.linspace(0, total_active_s, n)) if n > 1 else [0.0]
 
-    # ── 时长口径（与两步路 UI 对齐，已用 dog.kml 实测校准）──
-    #   PauseTime 单位 = 毫秒（dog: 5564027ms=5564s，运动=墙钟-5564=06:01:05 与两步路精确一致）
-    #   运动耗时 total_active_s = 墙钟(EndTime-BeginTime) - PauseTime/1000
-    #   总耗时   total_wall_s   = 墙钟(EndTime-BeginTime)
-    #   <when> = 墙钟轴（含暂停段），仅用于驱动轨迹节奏（标记停顿真实）
+    # ── 时长口径 ──
+    # 2026-11-12 用户要求：不再区分暂停，运动耗时与总耗时都按整条时间轴计
+    #   PauseTime 不再从运动耗时中扣除（停留时段照样计入运动耗时）
+    #   total_active_s = total_wall_s = 墙钟(EndTime-BeginTime)，缺墙钟时退回 when 跨度
+    #   <when> = 墙钟轴，用于驱动轨迹节奏（标记停顿时真实停住）
     begin_ms = int(meta.get("BeginTime", 0))
     end_ms = int(meta.get("EndTime", 0))
-    pause_s = float(meta.get("PauseTime", 0)) / 1000.0   # 毫秒 → 秒
+    pause_s = 0.0
     wall_s = max(0.0, (end_ms - begin_ms) / 1000.0) if begin_ms and end_ms else 0.0
     when_span = rel_times[-1] if rel_times else 0.0
-    if wall_s > 0:
-        total_active_s = max(0.0, wall_s - pause_s)
-        total_wall_s = wall_s
-    else:
-        # 无墙钟元数据：退回 when 跨度口径
-        total_active_s = when_span
-        total_wall_s = when_span + pause_s
+    total_wall_s = wall_s if wall_s > 0 else when_span
+    total_active_s = total_wall_s
 
     # when 时间戳保留真实停顿节奏（标记在停顿时段真实地停在原地）
     points = [(lon, lat, elev, float(t)) for (lon, lat, elev), t in zip(raw, rel_times)]
