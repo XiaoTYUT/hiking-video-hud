@@ -235,11 +235,13 @@ class BakeWorker(QThread):
     done = pyqtSignal(int, int)
 
     def __init__(self, folder: Path, clips, ratio: str, layout: dict,
-                 fit: str = "crop", crop_x: float = 0.5):
+                 fit: str = "crop", crop_x: float = 0.5,
+                 rotate: int = 90):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
         self.fit, self.crop_x = fit, crop_x
+        self.rotate = rotate
 
     def run(self):
         ok = fail = 0
@@ -252,7 +254,7 @@ class BakeWorker(QThread):
                 self.log.emit(f"开始 {clip.path.name} …")
                 out = out_dir / f"{clip.path.stem}_hud_{self.ratio.replace(':', 'x')}.mp4"
                 C.bake_clip(clip, clock, out, 30, width, height, 8, None,
-                            self.layout, self.fit, self.crop_x)
+                            self.layout, self.fit, self.crop_x, self.rotate)
                 ok += 1
                 self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
             except Exception as exc:  # 单段失败不中断
@@ -276,6 +278,7 @@ class HudEditor(QMainWindow):
         self.ratio = "9:16"
         self.fit = "crop"
         self.crop_x = 0.5
+        self.rotate = 90
         # 每种画幅各自记住编辑结果
         self.layouts: dict[str, dict] = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
 
@@ -340,6 +343,12 @@ class HudEditor(QMainWindow):
         self.cmb_fit.addItems(["铺满裁切", "完整画面(模糊底)"])
         self.cmb_fit.currentIndexChanged.connect(self._switch_fit)
         fit_row.addWidget(self.cmb_fit)
+        fit_row.addWidget(QLabel("旋转"))
+        self.cmb_rotate = QComboBox()
+        self.cmb_rotate.addItems(["0°", "90°", "180°", "270°"])
+        self.cmb_rotate.setCurrentIndex(1)
+        self.cmb_rotate.currentIndexChanged.connect(self._switch_rotate)
+        fit_row.addWidget(self.cmb_rotate)
         fit_row.addStretch(1)
         rv.addLayout(fit_row)
 
@@ -475,7 +484,7 @@ class HudEditor(QMainWindow):
         width, height = C.RATIOS[self.ratio]
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "mid.png"
-            vf = C.fit_chain(width, height, self.fit, self.crop_x)
+            vf = C.fit_chain(width, height, self.fit, self.crop_x, self.rotate)
             subprocess.run(
                 [R._ffmpeg_exe(), "-y", "-ss", f"{self.clip_mid:.3f}",
                  "-i", str(clip.path), "-frames:v", "1", "-vf", vf, str(out)],
@@ -599,8 +608,22 @@ class HudEditor(QMainWindow):
     def _switch_ratio(self, ratio: str) -> None:
         self._capture_layout()
         self.ratio = ratio
+        # 竖拍横存素材：9:16 默认转 90°，16:9 不转
+        target = 1 if ratio == "9:16" else 0
+        if self.cmb_rotate.currentIndex() != target:
+            self.cmb_rotate.blockSignals(True)
+            self.cmb_rotate.setCurrentIndex(target)
+            self.cmb_rotate.blockSignals(False)
+            self.rotate = [0, 90, 180, 270][target]
         row = self.list_clips.currentRow()
         self._build_hud()
+        if row >= 0 and row < len(self.clips):
+            self._extract_base(self.clips[row])
+            self._render_preview()
+
+    def _switch_rotate(self, idx: int) -> None:
+        self.rotate = [0, 90, 180, 270][idx]
+        row = self.list_clips.currentRow()
         if row >= 0 and row < len(self.clips):
             self._extract_base(self.clips[row])
             self._render_preview()
@@ -659,7 +682,7 @@ class HudEditor(QMainWindow):
         self._capture_layout()
         layout = dict(self.layouts[self.ratio])
         self.worker = BakeWorker(self.folder, picked, self.ratio, layout,
-                                 self.fit, self.crop_x)
+                                 self.fit, self.crop_x, self.rotate)
         self.worker.log.connect(self.log.append)
         self.worker.done.connect(
             lambda ok, fail: self.log.append(f"批量结束：成功 {ok}，失败 {fail}"))
