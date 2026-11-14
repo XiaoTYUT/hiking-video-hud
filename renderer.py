@@ -1180,14 +1180,51 @@ class Renderer:
         """
         n = len(self.points)
         idx_f = max(0.0, min(n - 1, float(idx)))
-        idx = int(idx_f)              # 整数索引用于轨迹切片/当前位置标记
-        projected = self.get_projected()
-        # 超采样因子（输出倍率）：画布与投影已按该倍率放大，
-        # 这里只负责把「写死的像素尺寸」同步放大，保证构图比例不变、细节更多
-        ss = int(getattr(self, "_ss", 1) or 1)
 
         img = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
+
+        # 1~2c) 轨迹图层（未走/已走折线、起终点、关键节点、当前位置）
+        self._draw_track_layer(img, d, idx_f)
+
+        # 3) 数据面板（数值按浮点索引插值 → 帧间连续变化，不再整点跳变）
+        ascent = interp_at(self.cum_ascent, idx_f)
+        dist_km = interp_at(self.cum_dist, idx_f) / 1000.0
+        elapsed = interp_at(self.cum_time, idx_f)
+        elev = self._interp_elev(idx_f)
+        slope = interp_at(self.slope_pct, idx_f)
+        pace = interp_at(self.pace_s, idx_f)
+        self._draw_panel(d, ascent, dist_km, elapsed, elev, slope, pace)
+
+        # 3b) 动态坡度仪（独立于数据面板，可单独拖动/调大小）
+        self._draw_slope_gauge(img, idx_f)
+
+        # 3c) 进度环（当前里程 / 全程里程，独立于数据面板）
+        self._draw_progress_ring(img, idx_f)
+
+        # 4) 地图导航面板（以当前位置为中心，始终北朝上）
+        if self.show_map:
+            self._draw_map(img, d, idx_f)   # 传浮点 idx：地图中心平滑插值
+
+        # 5) 海拔一览图（整条路线的海拔剖面 + 跟随当前位置的动态标记）
+        if getattr(self, "show_elev_profile", False):
+            self._draw_elev_profile(img, d, idx_f)
+
+        # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
+        if getattr(self, "show_heart_card", False):
+            self._draw_heart_card(img, idx_f)
+
+        return img
+
+    def _draw_track_layer(self, img: Image.Image, d: ImageDraw.ImageDraw,
+                          idx_f: float) -> None:
+        """轨迹图层：未走/已走折线、起终点、关键节点、当前位置标记。
+
+        HUD 叠加层与完整视频共用同一套绘制，保证所见即所得。
+        """
+        idx = int(max(0.0, idx_f))
+        projected = self.get_projected()
+        ss = int(getattr(self, "_ss", 1) or 1)
 
         # 线宽/标记随用户缩放同步（GUI 画笔随 item 缩放，视频需一致才是所见即所得）
         # 轨迹粗细可由用户设置：紫 = trajectory_width，红 = +1px 强调
@@ -1248,35 +1285,6 @@ class Renderer:
                       fill=(255, 255, 255, 255))
             d.ellipse([cx - 4 * ss, cy - 4 * ss, cx + 4 * ss, cy + 4 * ss],
                       fill=(255, 60, 60, 255))
-
-        # 3) 数据面板（数值按浮点索引插值 → 帧间连续变化，不再整点跳变）
-        ascent = interp_at(self.cum_ascent, idx_f)
-        dist_km = interp_at(self.cum_dist, idx_f) / 1000.0
-        elapsed = interp_at(self.cum_time, idx_f)
-        elev = self._interp_elev(idx_f)
-        slope = interp_at(self.slope_pct, idx_f)
-        pace = interp_at(self.pace_s, idx_f)
-        self._draw_panel(d, ascent, dist_km, elapsed, elev, slope, pace)
-
-        # 3b) 动态坡度仪（独立于数据面板，可单独拖动/调大小）
-        self._draw_slope_gauge(img, idx_f)
-
-        # 3c) 进度环（当前里程 / 全程里程，独立于数据面板）
-        self._draw_progress_ring(img, idx_f)
-
-        # 4) 地图导航面板（以当前位置为中心，始终北朝上）
-        if self.show_map:
-            self._draw_map(img, d, idx_f)   # 传浮点 idx：地图中心平滑插值
-
-        # 5) 海拔一览图（整条路线的海拔剖面 + 跟随当前位置的动态标记）
-        if getattr(self, "show_elev_profile", False):
-            self._draw_elev_profile(img, d, idx_f)
-
-        # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
-        if getattr(self, "show_heart_card", False):
-            self._draw_heart_card(img, idx_f)
-
-        return img
 
     def _interp_elev(self, idx_f: float) -> float:
         """平滑后的海拔按浮点索引插值（避免逐帧重建海拔列表）。"""
