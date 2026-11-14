@@ -440,6 +440,8 @@ def main() -> None:
     ap.add_argument("--skip-existing", action="store_true", help="跳过已生成的输出")
     ap.add_argument("--list", action="store_true", help="只打印同步清单，不渲染")
     ap.add_argument("--preview-dir", default="", help="预览 JPG 输出目录（默认不导出）")
+    ap.add_argument("--preview-count", type=int, default=3,
+                    help="每段导出几张预览帧（1 = 只取中间一帧）")
     ap.add_argument("--preview-only", action="store_true",
                     help="只导出叠加后的预览 JPG，不渲染视频")
     args = ap.parse_args()
@@ -494,7 +496,8 @@ def main() -> None:
         out = out_dir / f"{clip.path.stem}{suffix}"
         if args.preview_only:
             for p in export_previews(clip, clock, preview_dir, width,
-                                     height, style_path, layout=layout):
+                                     height, style_path,
+                                     count=args.preview_count, layout=layout):
                 print(f"  预览: {p}")
             continue
         if args.skip_existing and out.exists() and out.stat().st_size > 0:
