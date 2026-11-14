@@ -18,7 +18,7 @@ from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
                              QLabel, QListWidget, QListWidgetItem, QMainWindow,
-                             QMessageBox, QPushButton, QScrollArea,
+                             QMessageBox, QPushButton, QScrollArea, QSlider,
                              QTextEdit, QVBoxLayout, QWidget)
 
 import clip_hud as C
@@ -234,10 +234,12 @@ class BakeWorker(QThread):
     log = pyqtSignal(str)
     done = pyqtSignal(int, int)
 
-    def __init__(self, folder: Path, clips, ratio: str, layout: dict):
+    def __init__(self, folder: Path, clips, ratio: str, layout: dict,
+                 fit: str = "crop", crop_x: float = 0.5):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
+        self.fit, self.crop_x = fit, crop_x
 
     def run(self):
         ok = fail = 0
@@ -250,7 +252,7 @@ class BakeWorker(QThread):
                 self.log.emit(f"开始 {clip.path.name} …")
                 out = out_dir / f"{clip.path.stem}_hud_{self.ratio.replace(':', 'x')}.mp4"
                 C.bake_clip(clip, clock, out, 30, width, height, 8, None,
-                            self.layout)
+                            self.layout, self.fit, self.crop_x)
                 ok += 1
                 self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
             except Exception as exc:  # 单段失败不中断
@@ -272,6 +274,8 @@ class HudEditor(QMainWindow):
         self.base_frame: QImage | None = None
         self.clip_mid = 0.0
         self.ratio = "9:16"
+        self.fit = "crop"
+        self.crop_x = 0.5
         # 每种画幅各自记住编辑结果
         self.layouts: dict[str, dict] = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
 
@@ -328,6 +332,25 @@ class HudEditor(QMainWindow):
         ratio_row.addWidget(self.cmb_ratio)
         ratio_row.addStretch(1)
         rv.addLayout(ratio_row)
+
+        # 画面适配：铺满裁切（会裁掉两侧）/ 完整画面（模糊底）
+        fit_row = QHBoxLayout()
+        fit_row.addWidget(QLabel("画面"))
+        self.cmb_fit = QComboBox()
+        self.cmb_fit.addItems(["铺满裁切", "完整画面(模糊底)"])
+        self.cmb_fit.currentIndexChanged.connect(self._switch_fit)
+        fit_row.addWidget(self.cmb_fit)
+        fit_row.addStretch(1)
+        rv.addLayout(fit_row)
+
+        crop_row = QHBoxLayout()
+        crop_row.addWidget(QLabel("裁切位置"))
+        self.sld_crop = QSlider(Qt.Horizontal)
+        self.sld_crop.setRange(0, 100)
+        self.sld_crop.setValue(50)
+        self.sld_crop.valueChanged.connect(self._switch_crop_x)
+        crop_row.addWidget(self.sld_crop, 1)
+        rv.addLayout(crop_row)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -452,8 +475,7 @@ class HudEditor(QMainWindow):
         width, height = C.RATIOS[self.ratio]
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "mid.png"
-            vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                  f"crop={width}:{height},setsar=1")
+            vf = C.fit_chain(width, height, self.fit, self.crop_x)
             subprocess.run(
                 [R._ffmpeg_exe(), "-y", "-ss", f"{self.clip_mid:.3f}",
                  "-i", str(clip.path), "-frames:v", "1", "-vf", vf, str(out)],
@@ -583,6 +605,23 @@ class HudEditor(QMainWindow):
             self._extract_base(self.clips[row])
             self._render_preview()
 
+    def _switch_fit(self, idx: int) -> None:
+        self.fit = "blur" if idx == 1 else "crop"
+        self.sld_crop.setEnabled(self.fit == "crop")
+        row = self.list_clips.currentRow()
+        if row >= 0 and row < len(self.clips):
+            self._extract_base(self.clips[row])
+            self._render_preview()
+
+    def _switch_crop_x(self, val: int) -> None:
+        self.crop_x = val / 100.0
+        if self.fit != "crop":
+            return
+        row = self.list_clips.currentRow()
+        if row >= 0 and row < len(self.clips):
+            self._extract_base(self.clips[row])
+            self._render_preview()
+
     # ───────── 预设 & 出片 ─────────
     def _save_preset(self) -> None:
         self._capture_layout()
@@ -619,7 +658,8 @@ class HudEditor(QMainWindow):
             return
         self._capture_layout()
         layout = dict(self.layouts[self.ratio])
-        self.worker = BakeWorker(self.folder, picked, self.ratio, layout)
+        self.worker = BakeWorker(self.folder, picked, self.ratio, layout,
+                                 self.fit, self.crop_x)
         self.worker.log.connect(self.log.append)
         self.worker.done.connect(
             lambda ok, fail: self.log.append(f"批量结束：成功 {ok}，失败 {fail}"))
