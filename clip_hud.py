@@ -9,9 +9,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -118,7 +120,8 @@ class TrackClock:
     """
 
     def __init__(self, kml_path: Path):
-        points, meta = R.parse_kml(kml_path)
+        self.kml_path = Path(kml_path)
+        points, meta = R.parse_kml(self.kml_path)
         self.points = points
         self.begin = datetime.fromtimestamp(meta["begin_ms"] / 1000.0, CST).replace(tzinfo=None)
         self.wall_s = max(0.0, (meta["end_ms"] - meta["begin_ms"]) / 1000.0)
@@ -176,10 +179,10 @@ class HudRenderer:
         self.height = height
         self.x0 = MARGIN
         self.y0 = height - MARGIN - CARD_H
-        self.chart = (self.x0 + PAD, self.y0 + 172, CARD_W - 2 * PAD, 88)
+        self.chart = (self.x0 + PAD, self.y0 + 178, CARD_W - 2 * PAD, 86)
 
         self.f_label = R.load_font(22)
-        self.f_value = R.load_font(42, bold=True)
+        self.f_value = R.load_font(50, bold=True)
         self.f_unit = R.load_font(20)
         self.f_small = R.load_font(20)
 
@@ -205,19 +208,17 @@ class HudRenderer:
 
     def _metric(self, d: ImageDraw.ImageDraw, x: int, y: int, label: str,
                 value: str, unit: str, right: bool) -> None:
+        if right:
+            d.text((x, y), label, fill=self.label_color, font=self.f_label, anchor="ra")
+            d.text((x, y + 82), value, fill=self.value_color,
+                   font=self.f_value, anchor="rb")
+            return
         d.text((x, y), label, fill=self.label_color, font=self.f_label, anchor="la")
         vb = d.textbbox((0, 0), value, font=self.f_value, anchor="lb")
         vw = vb[2] - vb[0]
-        uw = 0
+        d.text((x, y + 82), value, fill=self.value_color, font=self.f_value, anchor="lb")
         if unit:
-            ub = d.textbbox((0, 0), unit, font=self.f_unit, anchor="lb")
-            uw = ub[2] - ub[0]
-        total_w = vw + (8 + uw if unit else 0)
-        vx = x - total_w if right else x
-        base_y = y + 82
-        d.text((vx, base_y), value, fill=self.value_color, font=self.f_value, anchor="lb")
-        if unit:
-            d.text((vx + vw + 8, base_y), unit, fill=self.label_color,
+            d.text((x + vw + 8, y + 82), unit, fill=self.label_color,
                    font=self.f_unit, anchor="lb")
 
     def frame(self, t_since_begin: float) -> Image.Image:
@@ -235,15 +236,20 @@ class HudRenderer:
         )
 
         # 两列指标
-        self._metric(d, self.x0 + PAD, self.y0 + 28, "累计里程",
+        self._metric(d, self.x0 + PAD, self.y0 + 26, "累计里程",
                      f"{dist_m / 1000.0:.2f}", "km", right=False)
-        self._metric(d, self.x0 + CARD_W - PAD, self.y0 + 28, "运动用时",
+        self._metric(d, self.x0 + CARD_W - PAD, self.y0 + 26, "运动用时",
                      _clock(elapsed), "", right=True)
 
-        # 分隔线
-        ly = self.y0 + 146
-        d.line([self.x0 + PAD, ly, self.x0 + CARD_W - PAD, ly],
-               fill=(255, 255, 255, 30), width=1)
+        # 轨迹进度条
+        bar_x, bar_y = self.x0 + PAD, self.y0 + 132
+        bar_w = CARD_W - 2 * PAD
+        prog = min(max(dist_m / self.chart_total, 0.0), 1.0)
+        d.rounded_rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + 6],
+                            radius=3, fill=(255, 255, 255, 26))
+        if prog > 0:
+            d.rounded_rectangle([bar_x, bar_y, bar_x + max(bar_w * prog, 6), bar_y + 6],
+                                radius=3, fill=self.accent)
 
         # 海拔剖面
         cx, cy, cw, ch = self.chart
@@ -281,18 +287,48 @@ def _ffmpeg() -> str:
     return R._ffmpeg_exe()
 
 
+_WORKER: dict = {}
+
+
+def _init_worker(kml_path: str, start_iso: str, width: int, height: int,
+                 frames_dir: str) -> None:
+    clock = TrackClock(Path(kml_path))
+    _WORKER["hud"] = HudRenderer(clock, width, height)
+    _WORKER["offset"] = (datetime.fromisoformat(start_iso) - clock.begin).total_seconds()
+    _WORKER["dir"] = Path(frames_dir)
+
+
+def _render_one(task: Tuple[int, int]) -> int:
+    f, fps = task
+    _WORKER["hud"].frame(_WORKER["offset"] + f / fps).save(
+        _WORKER["dir"] / f"{f:05d}.png")
+    return f
+
+
 def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
-                fps: int = 30, width: int = 1920, height: int = 1080) -> Path:
-    hud = HudRenderer(clock, width, height)
+                fps: int = 30, width: int = 1920, height: int = 1080,
+                jobs: int = 1) -> Path:
     offset = (clip.start - clock.begin).total_seconds()
     total = max(1, int(round(clip.duration * fps)))
 
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
-        for f in range(total):
-            hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
-            if (f + 1) % 60 == 0:
-                print(f"  {clip.path.name} {f + 1}/{total}", flush=True)
+        if jobs > 1:
+            count = 0
+            with ProcessPoolExecutor(max_workers=jobs, initializer=_init_worker,
+                                     initargs=(str(clock.kml_path), clip.start.isoformat(),
+                                               width, height, str(frames_dir))) as ex:
+                for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
+                                chunksize=12):
+                    count += 1
+                    if count % 200 == 0:
+                        print(f"  {clip.path.name} {count}/{total}", flush=True)
+        else:
+            hud = HudRenderer(clock, width, height)
+            for f in range(total):
+                hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
+                if (f + 1) % 60 == 0:
+                    print(f"  {clip.path.name} {f + 1}/{total}", flush=True)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
@@ -354,8 +390,12 @@ def main() -> None:
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--jobs", type=int, default=0,
+                    help="并行渲染进程数，默认 CPU 核数一半（最多 8）")
     ap.add_argument("--preview-dir", default="", help="预览 JPG 输出目录（默认不导出）")
     args = ap.parse_args()
+
+    jobs = args.jobs or max(1, min(8, (os.cpu_count() or 4) // 2))
 
     folder = Path(args.folder)
     kml = Path(args.kml) if args.kml else next(folder.glob("*.kml"))
@@ -382,7 +422,7 @@ def main() -> None:
               f"{clip.duration:.1f}s  ({clip.start_source})"
               f"{'' if in_range else '  [超出轨迹时间范围]'}")
         out = render_clip(clip, clock, out_dir / f"{clip.path.stem}_hud.mov",
-                          args.fps, args.width, args.height)
+                          args.fps, args.width, args.height, jobs)
         print(f"  → {out}  ({out.stat().st_size / 1024 / 1024:.1f} MB)")
         if preview_dir:
             for p in export_previews(clip, clock, preview_dir, args.fps,
