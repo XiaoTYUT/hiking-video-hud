@@ -295,6 +295,24 @@ def _ffmpeg() -> str:
     return R._ffmpeg_exe()
 
 
+def fit_chain(width: int, height: int, fit: str = "crop",
+              crop_x: float = 0.5) -> str:
+    """画面适配滤镜链（单输入 → 单输出，不含 [0:v] 前缀）。
+
+    crop：等比放大铺满后按位置裁切（默认居中，会裁掉两侧）；
+    blur：完整画面缩到画幅内，空余用同画面模糊放大填充（不丢画面内容）。
+    """
+    if fit == "blur":
+        return (f"split=2[bgs][fgs];"
+                f"[bgs]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},gblur=sigma=28,eq=brightness=-0.06[bg];"
+                f"[fgs]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+    x = min(max(float(crop_x), 0.0), 1.0)
+    return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}:(iw-ow)*{x:.4f}:0,setsar=1")
+
+
 _WORKER: dict = {}
 
 
@@ -364,19 +382,17 @@ def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
 
 def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
               fps: int, width: int, height: int, jobs: int,
-              style_path: Path | None, layout: dict | None = None) -> Path:
+              style_path: Path | None, layout: dict | None = None,
+              fit: str = "crop", crop_x: float = 0.5) -> Path:
     """把 HUD 直接烧录进原片，输出带声音的完整新视频（H.264/AAC）。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
         render_frames(clip, clock, frames_dir, fps, width, height, jobs,
                       style_path, layout)
 
-        # 竖屏等尺寸不一致时按「铺满裁切」变换原片，避免拉伸变形
-        if (width, height) != (clip.width, clip.height):
-            base = (f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                    f"crop={width}:{height},setsar=1[b];[b][1:v]overlay=0:0:format=auto[v]")
-        else:
-            base = "[0:v][1:v]overlay=0:0:format=auto[v]"
+        # 画面适配：裁切（默认居中）或完整画面 + 模糊底
+        base = (f"[0:v]{fit_chain(width, height, fit, crop_x)}[b];"
+                f"[b][1:v]overlay=0:0:format=auto[v]")
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
@@ -396,14 +412,13 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
 
 def export_previews(clip: ClipInfo, clock: TrackClock, out_dir: Path,
                     width: int, height: int, style_path: Path | None,
-                    count: int = 3, layout: dict | None = None) -> List[Path]:
+                    count: int = 3, layout: dict | None = None,
+                    fit: str = "crop", crop_x: float = 0.5) -> List[Path]:
     """把仪表盘叠到原视频真实画面上，导出 JPG 预览。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     hud = DashboardHud(clock.kml_path, width, height, style_path, layout)
     offset = (clip.start - clock.begin).total_seconds()
-    # 尺寸不一致时铺满裁切（竖屏预览不能拉伸变形）
-    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-          f"crop={width}:{height},setsar=1")
+    vf = fit_chain(width, height, fit, crop_x)
     paths: List[Path] = []
     for i in range(count):
         t = clip.duration * (i + 1) / (count + 1)
@@ -446,6 +461,10 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=0, help="覆盖画幅高度")
     ap.add_argument("--bake", action="store_true",
                     help="把仪表盘烧录进原片，输出完整新视频（带声音），而不是透明叠加层")
+    ap.add_argument("--fit", default="crop", choices=["crop", "blur"],
+                    help="竖屏画面适配：crop 铺满裁切（默认）/ blur 完整画面+模糊底")
+    ap.add_argument("--crop-x", type=float, default=0.5,
+                    help="裁切时的水平位置 0=最左 0.5=居中 1=最右")
     ap.add_argument("--jobs", type=int, default=0,
                     help="并行渲染进程数，默认 CPU 核数一半（最多 8）")
     ap.add_argument("--skip-existing", action="store_true", help="跳过已生成的输出")
@@ -508,7 +527,8 @@ def main() -> None:
         if args.preview_only:
             for p in export_previews(clip, clock, preview_dir, width,
                                      height, style_path,
-                                     count=args.preview_count, layout=layout):
+                                     count=args.preview_count, layout=layout,
+                                     fit=args.fit, crop_x=args.crop_x):
                 print(f"  预览: {p}")
             continue
         if args.skip_existing and out.exists() and out.stat().st_size > 0:
@@ -516,8 +536,12 @@ def main() -> None:
             continue
         try:
             renderer_fn = bake_clip if args.bake else render_clip
-            out = renderer_fn(clip, clock, out, args.fps, width, height,
-                              jobs, style_path, layout)
+            if args.bake:
+                out = renderer_fn(clip, clock, out, args.fps, width, height,
+                                  jobs, style_path, layout, args.fit, args.crop_x)
+            else:
+                out = renderer_fn(clip, clock, out, args.fps, width, height,
+                                  jobs, style_path, layout)
         except Exception as exc:  # 单段失败不影响其余片段
             failures.append((clip.path.name, str(exc)))
             print(f"  ！渲染失败: {exc}")
