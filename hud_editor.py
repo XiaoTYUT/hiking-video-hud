@@ -33,6 +33,7 @@ def pil_to_qimage(img: Image.Image) -> QImage:
 
 # 每个组件：canonical key → (显示名, 启用开关属性)
 COMPONENTS = [
+    ("track", "轨迹", "show_trajectory"),
     ("panel", "数据面板", None),
     ("gauge", "坡度仪", "show_slope_gauge"),
     ("ring", "进度环", "show_progress_ring"),
@@ -51,6 +52,7 @@ class HudCanvas(QWidget):
         super().__init__(parent)
         self.base = QImage()
         self.hud_img = QImage()
+        self.hud: C.DashboardHud | None = None
         self.renderer: R.Renderer | None = None
         self.ratio = "16:9"
         self.current = ""
@@ -59,11 +61,12 @@ class HudCanvas(QWidget):
         self.setMouseTracking(True)
 
     # ── 数据 ──
-    def set_images(self, base: QImage, hud: QImage,
-                   renderer: R.Renderer, ratio: str) -> None:
+    def set_images(self, base: QImage, hud_img: QImage,
+                   hud: C.DashboardHud, ratio: str) -> None:
         self.base = base
-        self.hud_img = hud
-        self.renderer = renderer
+        self.hud_img = hud_img
+        self.hud = hud
+        self.renderer = hud.r
         self.ratio = ratio
         self.update()
 
@@ -96,6 +99,9 @@ class HudCanvas(QWidget):
             pad = r.panel_bg_pad * r.panel_scale
             return QRectF(r.panel_pos[0] - pad, r.panel_pos[1] - pad,
                           w + 2 * pad, h + 2 * pad)
+        if key == "track":
+            x0, y0, x1, y1 = r.get_bounds()
+            return QRectF(x0, y0, max(1.0, x1 - x0), max(1.0, y1 - y0))
         if key == "gauge":
             fw, fh = R.gauge_footprint(r.gauge_style, r.slope_gauge_size)
             return QRectF(*r.slope_gauge_pos, fw, fh)
@@ -115,6 +121,7 @@ class HudCanvas(QWidget):
         if r is None:
             return False
         flags = {"panel": bool(r.panel_fields),
+                 "track": bool(self.hud and self.hud.show_trajectory),
                  "gauge": r.show_slope_gauge,
                  "ring": r.show_progress_ring,
                  "elev": r.show_elev_profile,
@@ -171,13 +178,19 @@ class HudCanvas(QWidget):
         attrs = {"panel": "panel_pos", "gauge": "slope_gauge_pos",
                  "ring": "progress_ring_pos", "elev": "elev_profile_pos",
                  "heart": "hr_card_pos"}
+        if key == "track":
+            ox, oy = r.trajectory_offset
+            r.trajectory_offset = (ox + dx, oy + dy)
+            return
         attr = attrs[key]
         x, y = getattr(r, attr)
         setattr(r, attr, (x + dx, y + dy))
 
     def _scale(self, key: str, f: float) -> None:
         r = self.renderer
-        if key == "panel":
+        if key == "track":
+            r.trajectory_scale = max(0.1, min(5.0, r.trajectory_scale * f))
+        elif key == "panel":
             r.panel_scale = max(0.3, min(4.0, r.panel_scale * f))
         elif key == "gauge":
             r.slope_gauge_size = max(60.0, min(900.0, r.slope_gauge_size * f))
@@ -350,15 +363,15 @@ class HudEditor(QMainWindow):
                 self.spins[key][attr] = sp
                 grid.addWidget(sp, 0, col * 2 + 1)
 
-            size_specs = ([("scale", "大小")] if key == "panel" else
+            size_specs = ([("scale", "大小")] if key in ("panel", "track") else
                           [("w", "宽"), ("h", "高")] if key in ("elev", "heart")
                           else [("size", "大小")])
             for col, (attr, label) in enumerate(size_specs):
                 grid.addWidget(QLabel(label), 1, col * 2)
                 sp = QDoubleSpinBox()
                 sp.setRange(0, 4000)
-                sp.setDecimals(2 if key == "panel" else 1)
-                sp.setSingleStep(0.05 if key == "panel" else 5)
+                sp.setDecimals(2 if key in ("panel", "track") else 1)
+                sp.setSingleStep(0.05 if key in ("panel", "track") else 5)
                 sp.setFixedWidth(84)
                 sp.valueChanged.connect(
                     lambda _v, k=key, a=attr: self._on_spin(k, a))
@@ -454,14 +467,18 @@ class HudEditor(QMainWindow):
         offset = (self.clips[self.list_clips.currentRow()].start
                   - self.hud.clock.begin).total_seconds() + self.clip_mid
         hud_img = pil_to_qimage(self.hud.frame(offset))
-        self.canvas.set_images(self.base_frame, hud_img, self.hud.r, self.ratio)
+        self.canvas.set_images(self.base_frame, hud_img, self.hud, self.ratio)
         self._sync_spins()
 
     # ───────── 参数联动 ─────────
     def _toggle(self, flag: str, on: bool) -> None:
-        if self.hud:
+        if not self.hud:
+            return
+        if flag == "show_trajectory":
+            self.hud.show_trajectory = on
+        else:
             setattr(self.hud.r, flag, on)
-            self._schedule()
+        self._schedule()
 
     def _on_canvas_changed(self) -> None:
         self._schedule()
@@ -480,7 +497,10 @@ class HudEditor(QMainWindow):
         r = self.hud.r
         sp = self.spins[key]
         x, y = sp["x"].value(), sp["y"].value()
-        if key == "panel":
+        if key == "track":
+            r.trajectory_offset = (x, y)
+            r.trajectory_scale = max(0.1, min(5.0, sp["scale"].value()))
+        elif key == "panel":
             r.panel_pos = (x, y)
             r.panel_scale = max(0.3, min(4.0, sp["scale"].value()))
         elif key == "gauge":
@@ -504,6 +524,7 @@ class HudEditor(QMainWindow):
             return
         r = self.hud.r
         vals = {
+            "track": (r.trajectory_offset, {"scale": r.trajectory_scale}),
             "panel": (r.panel_pos, {"scale": r.panel_scale}),
             "gauge": (r.slope_gauge_pos, {"size": r.slope_gauge_size}),
             "ring": (r.progress_ring_pos, {"size": r.progress_ring_size}),
@@ -511,6 +532,7 @@ class HudEditor(QMainWindow):
                                           "h": r.elev_profile_h}),
             "heart": (r.hr_card_pos, {"w": r.hr_card_w, "h": r.hr_card_h}),
         }
+        self.checks["track"].setChecked(self.hud.show_trajectory)
         self.checks["gauge"].setChecked(r.show_slope_gauge)
         self.checks["ring"].setChecked(r.show_progress_ring)
         self.checks["elev"].setChecked(r.show_elev_profile)
@@ -531,6 +553,9 @@ class HudEditor(QMainWindow):
             return
         r = self.hud.r
         self.layouts[self.ratio] = {
+            "show_trajectory": self.hud.show_trajectory,
+            "trajectory_offset": list(r.trajectory_offset),
+            "trajectory_scale": r.trajectory_scale,
             "show_slope_gauge": r.show_slope_gauge,
             "show_progress_ring": r.show_progress_ring,
             "show_elev_profile": r.show_elev_profile,
