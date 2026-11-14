@@ -392,6 +392,8 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=1080)
     ap.add_argument("--jobs", type=int, default=0,
                     help="并行渲染进程数，默认 CPU 核数一半（最多 8）")
+    ap.add_argument("--skip-existing", action="store_true", help="跳过已生成的输出")
+    ap.add_argument("--list", action="store_true", help="只打印同步清单，不渲染")
     ap.add_argument("--preview-dir", default="", help="预览 JPG 输出目录（默认不导出）")
     args = ap.parse_args()
 
@@ -415,19 +417,43 @@ def main() -> None:
         print("没有匹配的视频")
         return
 
+    failures: List[Tuple[str, str]] = []
     for clip in clips:
         end = clip.start + timedelta(seconds=clip.duration)
         in_range = end > clock.begin and clip.start < clock.begin + timedelta(seconds=clock.wall_s)
-        print(f"\n{clip.path.name}  {clip.start:%H:%M:%S} → {end:%H:%M:%S}  "
-              f"{clip.duration:.1f}s  ({clip.start_source})"
-              f"{'' if in_range else '  [超出轨迹时间范围]'}")
-        out = render_clip(clip, clock, out_dir / f"{clip.path.stem}_hud.mov",
-                          args.fps, args.width, args.height, jobs)
+        head = (f"\n{clip.path.name}  {clip.start:%H:%M:%S} → {end:%H:%M:%S}  "
+                f"{clip.duration:.1f}s  ({clip.start_source})")
+        if args.list:
+            mid = (clip.start - clock.begin).total_seconds() + clip.duration / 2
+            _, dist_m, elev = clock.sample(mid)
+            print(f"{clip.path.name:14s} {clip.start:%H:%M:%S}  {clip.duration:6.1f}s  "
+                  f"{dist_m / 1000:5.2f} km  {elev:6.0f} m"
+                  f"{'' if in_range else '  [超出轨迹范围]'}")
+            continue
+        print(head + ("" if in_range else "  [超出轨迹时间范围]"))
+
+        out = out_dir / f"{clip.path.stem}_hud.mov"
+        if args.skip_existing and out.exists() and out.stat().st_size > 0:
+            print(f"  跳过（已存在）: {out.name}")
+            continue
+        try:
+            out = render_clip(clip, clock, out, args.fps, args.width, args.height, jobs)
+        except Exception as exc:  # 单段失败不影响其余片段
+            failures.append((clip.path.name, str(exc)))
+            print(f"  ！渲染失败: {exc}")
+            continue
         print(f"  → {out}  ({out.stat().st_size / 1024 / 1024:.1f} MB)")
         if preview_dir:
             for p in export_previews(clip, clock, preview_dir, args.fps,
                                      args.width, args.height):
                 print(f"  预览: {p}")
+
+    if failures:
+        print(f"\n完成（{len(failures)} 段失败）:")
+        for name, err in failures:
+            print(f"  ✗ {name}: {err.splitlines()[0]}")
+    elif not args.list:
+        print(f"\n全部完成: {len(clips)} 段")
 
 
 if __name__ == "__main__":
