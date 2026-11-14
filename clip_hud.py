@@ -1,14 +1,14 @@
-"""短视频实时仪表盘 HUD 叠加层生成器（demo）
+"""短视频实时仪表盘叠加层生成器
 
-把目录里每个短视频按容器内的 creation_time 对齐到 KML 轨迹，
-逐帧渲染透明背景的仪表盘，输出 PNG alpha 编码的 MOV，供剪辑软件叠加。
+复用 renderer.Renderer 现有的仪表盘绘制（数据面板 / 坡度仪 /
+海拔剖面 / 心率卡），按每段短视频的 creation_time 对齐 KML 轨迹，
+输出透明背景的 PNG alpha MOV，供剪辑软件叠加到原片。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import subprocess
 import sys
@@ -26,6 +26,13 @@ import renderer as R
 
 CST = timezone(timedelta(hours=8))
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
+SETTINGS_PATH = Path(os.environ.get("APPDATA", "")) / "KmlPath" / "settings.json"
+
+# 工程文件字段 → Renderer 属性名的特殊映射（其余同名直接赋值）
+STYLE_ALIASES = {"line_width": "trajectory_width"}
+STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
+              "seg_traj_style", "segments", "use_segments", "render_scale",
+              "show_map", "map", "trajectory", "panel", "key_nodes"}
 
 
 # ─────────────────────── 视频探测 ───────────────────────
@@ -67,46 +74,37 @@ def _parse_utc(text: str) -> datetime | None:
 def probe_clip(path: Path) -> ClipInfo:
     info = _ffprobe_json(path)
     fmt = info.get("format", {})
-    streams = info.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    video = next((s for s in info.get("streams", [])
+                  if s.get("codec_type") == "video"), {})
 
-    # 时长以视频流为准（DJI_0020 音视频长度不一致，音轨不可信）
+    # 时长以视频流为准（个别文件音视频长度不一致，音轨不可信）
     duration = 0.0
     try:
         duration = float(video.get("duration") or 0)
     except (TypeError, ValueError):
         duration = 0.0
-    if duration <= 0:
-        num, _, den = str(video.get("avg_frame_rate", "0/1")).partition("/")
-        fps_ = float(num) / float(den) if den and float(den) else 0.0
-        nb = float(video.get("nb_frames") or 0)
-        if fps_ > 0 and nb > 0:
-            duration = nb / fps_
-    if duration <= 0:
-        duration = float(fmt.get("duration") or 0)
-
     fps = 0.0
     num, _, den = str(video.get("avg_frame_rate", "0/1")).partition("/")
     if den and float(den):
         fps = float(num) / float(den)
+    if duration <= 0 and fps > 0:
+        duration = float(video.get("nb_frames") or 0) / fps
+    if duration <= 0:
+        duration = float(fmt.get("duration") or 0)
 
     # 录制开始时刻：优先容器 creation_time（相机写入），缺失时用 mtime - 时长兜底
-    tags = fmt.get("tags", {})
-    start = _parse_utc(tags.get("creation_time", "")) or _parse_utc(video.get("tags", {}).get("creation_time", ""))
+    start = _parse_utc(fmt.get("tags", {}).get("creation_time", "")) or \
+        _parse_utc(video.get("tags", {}).get("creation_time", ""))
     source = "creation_time"
     if start is None:
-        mtime = datetime.fromtimestamp(path.stat().st_mtime)
-        start = mtime - timedelta(seconds=duration)
+        start = datetime.fromtimestamp(path.stat().st_mtime) - timedelta(seconds=duration)
         source = "mtime"
 
     return ClipInfo(
-        path=path,
-        start=start,
-        duration=duration,
+        path=path, start=start, duration=duration,
         width=int(video.get("width") or 1920),
         height=int(video.get("height") or 1080),
-        fps=fps,
-        start_source=source,
+        fps=fps, start_source=source,
     )
 
 
@@ -134,8 +132,7 @@ class TrackClock:
         raw_t = [0.0]
         for i in range(1, len(points)):
             seg = max(self.dist[i] - self.dist[i - 1], 0.0)
-            speed = max(float(speeds[i]), 0.3)
-            raw_t.append(raw_t[-1] + seg / speed)
+            raw_t.append(raw_t[-1] + seg / max(float(speeds[i]), 0.3))
         span = raw_t[-1]
         scale = self.wall_s / span if span > 1e-6 else 0.0
         self.cum_t = np.array([t * scale for t in raw_t], dtype=float)
@@ -152,132 +149,90 @@ class TrackClock:
         i = min(max(i, 0), n - 2)
         dt = self.cum_t[i + 1] - self.cum_t[i]
         frac = (t - self.cum_t[i]) / dt if dt > 1e-9 else 0.0
-        elev = self.elev[i] + frac * (self.elev[i + 1] - self.elev[i])
-        dist = self.dist[i] + frac * (self.dist[i + 1] - self.dist[i])
-        return i + frac, float(dist), float(elev)
+        return (i + frac,
+                float(self.dist[i] + frac * (self.dist[i + 1] - self.dist[i])),
+                float(self.elev[i] + frac * (self.elev[i + 1] - self.elev[i])))
 
 
-# ─────────────────────── HUD 绘制 ───────────────────────
+# ─────────────────────── 现有仪表盘复用 ───────────────────────
 
-CARD_W = 620
-CARD_H = 292
-MARGIN = 72
-PAD = 32
+def find_style_source(explicit: str = "") -> Path | None:
+    """定位仪表盘样式：显式指定优先，否则取上次工程的设置。"""
+    if explicit:
+        return Path(explicit)
+    try:
+        cfg = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        last = cfg.get("last_project", "")
+        if last and Path(last).exists():
+            return Path(last)
+    except (OSError, json.JSONDecodeError):
+        pass
+    return None
 
 
-def _clock(seconds: float) -> str:
-    seconds = max(0, int(round(seconds)))
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m}:{s:02d}"
+def apply_style(r: R.Renderer, cfg: dict) -> None:
+    """把工程文件里的仪表盘参数套到 Renderer 上（与 GUI 所见一致）。"""
+    for key, val in cfg.items():
+        if key in STYLE_SKIP:
+            continue
+        attr = STYLE_ALIASES.get(key, key)
+        if not hasattr(r, attr):
+            continue
+        if isinstance(val, list) and val and all(isinstance(x, int) for x in val):
+            val = tuple(val)
+        setattr(r, attr, val)
+
+    if "panel" in cfg:
+        r.panel_pos = tuple(cfg["panel"].get("pos", r.panel_pos))
+        r.panel_scale = cfg["panel"].get("scale", r.panel_scale)
+    if "trajectory" in cfg:
+        r.trajectory_offset = tuple(cfg["trajectory"].get("offset", r.trajectory_offset))
+        r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
+    r.key_nodes = [tuple(n) for n in cfg.get("key_nodes", [])]
+
+    r.show_map = False          # 叠加层不画地图
+    r.segments = None
+    r.use_segments = False
+    r.hr_recompute()
 
 
-class HudRenderer:
-    def __init__(self, clock: TrackClock, width: int = 1920, height: int = 1080):
-        self.clock = clock
-        self.width = width
-        self.height = height
-        self.x0 = MARGIN
-        self.y0 = height - MARGIN - CARD_H
-        self.chart = (self.x0 + PAD, self.y0 + 178, CARD_W - 2 * PAD, 86)
+class DashboardHud:
+    """只复用 Renderer 的仪表盘组件，不画地图、不画轨迹。"""
 
-        self.f_label = R.load_font(22)
-        self.f_value = R.load_font(50, bold=True)
-        self.f_unit = R.load_font(20)
-        self.f_small = R.load_font(20)
-
-        self.accent = (86, 196, 255, 255)
-        self.label_color = (150, 163, 180, 255)
-        self.value_color = (245, 248, 252, 255)
-
-        # 海拔剖面：横轴按累计里程铺满整个轨迹
-        total = max(float(clock.dist[-1]), 1.0)
-        cx, cy, cw, ch = self.chart
-        lo, hi = float(clock.elev.min()), float(clock.elev.max())
-        if hi - lo < 5.0:
-            mid = (hi + lo) / 2
-            lo, hi = mid - 2.5, mid + 2.5
-        pad_y = (hi - lo) * 0.15
-        lo, hi = lo - pad_y, hi + pad_y
-        self.elev_lo, self.elev_hi = lo, hi
-        self.profile = [
-            (cx + (float(d) / total) * cw, cy + ch - ((float(e) - lo) / (hi - lo)) * ch)
-            for d, e in zip(clock.dist, clock.elev)
-        ]
-        self.chart_total = total
-
-    def _metric(self, d: ImageDraw.ImageDraw, x: int, y: int, label: str,
-                value: str, unit: str, right: bool) -> None:
-        if right:
-            d.text((x, y), label, fill=self.label_color, font=self.f_label, anchor="ra")
-            d.text((x, y + 82), value, fill=self.value_color,
-                   font=self.f_value, anchor="rb")
-            return
-        d.text((x, y), label, fill=self.label_color, font=self.f_label, anchor="la")
-        vb = d.textbbox((0, 0), value, font=self.f_value, anchor="lb")
-        vw = vb[2] - vb[0]
-        d.text((x, y + 82), value, fill=self.value_color, font=self.f_value, anchor="lb")
-        if unit:
-            d.text((x + vw + 8, y + 82), unit, fill=self.label_color,
-                   font=self.f_unit, anchor="lb")
+    def __init__(self, kml_path: Path, width: int, height: int,
+                 style_source: Path | None = None):
+        self.r = R.Renderer(kml_path, width, height)
+        self.clock = TrackClock(kml_path)
+        if style_source and style_source.exists():
+            apply_style(self.r, json.loads(style_source.read_text(encoding="utf-8")))
+        self.r.show_map = False
 
     def frame(self, t_since_begin: float) -> Image.Image:
-        img = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-
-        idx_f, dist_m, elev = self.clock.sample(t_since_begin)
+        r = self.r
+        idx_f, _, _ = self.clock.sample(t_since_begin)
+        idx_f = max(0.0, min(len(r.points) - 1, idx_f))
         elapsed = min(max(t_since_begin, 0.0), self.clock.wall_s)
 
-        # 卡片
-        d.rounded_rectangle(
-            [self.x0, self.y0, self.x0 + CARD_W, self.y0 + CARD_H],
-            radius=26, fill=(12, 16, 24, 168),
-            outline=(255, 255, 255, 38), width=2,
+        img = Image.new("RGBA", (r.width, r.height), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+
+        r._draw_panel(
+            d,
+            R.interp_at(r.cum_ascent, idx_f),
+            R.interp_at(r.cum_dist, idx_f) / 1000.0,
+            elapsed,                      # 运动耗时按真实墙钟，保证与视频同步
+            r._interp_elev(idx_f),
+            R.interp_at(r.slope_pct, idx_f),
+            R.interp_at(r.pace_s, idx_f),
         )
-
-        # 两列指标
-        self._metric(d, self.x0 + PAD, self.y0 + 26, "累计里程",
-                     f"{dist_m / 1000.0:.2f}", "km", right=False)
-        self._metric(d, self.x0 + CARD_W - PAD, self.y0 + 26, "运动用时",
-                     _clock(elapsed), "", right=True)
-
-        # 轨迹进度条
-        bar_x, bar_y = self.x0 + PAD, self.y0 + 132
-        bar_w = CARD_W - 2 * PAD
-        prog = min(max(dist_m / self.chart_total, 0.0), 1.0)
-        d.rounded_rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + 6],
-                            radius=3, fill=(255, 255, 255, 26))
-        if prog > 0:
-            d.rounded_rectangle([bar_x, bar_y, bar_x + max(bar_w * prog, 6), bar_y + 6],
-                                radius=3, fill=self.accent)
-
-        # 海拔剖面
-        cx, cy, cw, ch = self.chart
-        d.text((cx, cy - 26), "海拔剖面", fill=self.label_color, font=self.f_small, anchor="la")
-        d.text((cx + cw, cy - 26), f"当前 {elev:.0f} m",
-               fill=self.value_color, font=self.f_small, anchor="ra")
-
-        n = len(self.profile)
-        cur = min(max(idx_f, 0.0), n - 1.0)
-        k = int(math.floor(cur))
-        frac = cur - k
-        k2 = min(k + 1, n - 1)
-        px = self.profile[k][0] + frac * (self.profile[k2][0] - self.profile[k][0])
-        py = self.profile[k][1] + frac * (self.profile[k2][1] - self.profile[k][1])
-
-        # 未走部分 + 已走部分
-        d.line(self.profile, fill=(255, 255, 255, 70), width=3, joint="curve")
-        walked = self.profile[: k + 1] + [(px, py)]
-        if len(walked) >= 2:
-            d.line(walked, fill=self.accent, width=3, joint="curve")
-            d.polygon([(cx, cy + ch)] + walked + [(px, cy + ch)], fill=(86, 196, 255, 46))
-        d.line([(cx, cy + ch), (cx + cw, cy + ch)], fill=(255, 255, 255, 34), width=1)
-
-        # 游标
-        d.ellipse([px - 10, py - 10, px + 10, py + 10], fill=(86, 196, 255, 60))
-        d.ellipse([px - 5, py - 5, px + 5, py + 5], fill=(255, 255, 255, 255))
-        d.ellipse([px - 3, py - 3, px + 3, py + 3], fill=self.accent)
-
+        if getattr(r, "show_slope_gauge", False):
+            r._draw_slope_gauge(img, idx_f)
+        if getattr(r, "show_progress_ring", False):
+            r._draw_progress_ring(img, idx_f)
+        if getattr(r, "show_elev_profile", False):
+            r._draw_elev_profile(img, d, idx_f)
+        if getattr(r, "show_heart_card", False):
+            r._draw_heart_card(img, idx_f)
         return img
 
 
@@ -291,10 +246,11 @@ _WORKER: dict = {}
 
 
 def _init_worker(kml_path: str, start_iso: str, width: int, height: int,
-                 frames_dir: str) -> None:
-    clock = TrackClock(Path(kml_path))
-    _WORKER["hud"] = HudRenderer(clock, width, height)
-    _WORKER["offset"] = (datetime.fromisoformat(start_iso) - clock.begin).total_seconds()
+                 frames_dir: str, style_path: str) -> None:
+    hud = DashboardHud(Path(kml_path), width, height,
+                       Path(style_path) if style_path else None)
+    _WORKER["hud"] = hud
+    _WORKER["offset"] = (datetime.fromisoformat(start_iso) - hud.clock.begin).total_seconds()
     _WORKER["dir"] = Path(frames_dir)
 
 
@@ -306,8 +262,8 @@ def _render_one(task: Tuple[int, int]) -> int:
 
 
 def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
-                fps: int = 30, width: int = 1920, height: int = 1080,
-                jobs: int = 1) -> Path:
+                fps: int, width: int, height: int, jobs: int,
+                style_path: Path | None) -> Path:
     offset = (clip.start - clock.begin).total_seconds()
     total = max(1, int(round(clip.duration * fps)))
 
@@ -315,42 +271,38 @@ def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
         frames_dir = Path(td)
         if jobs > 1:
             count = 0
-            with ProcessPoolExecutor(max_workers=jobs, initializer=_init_worker,
-                                     initargs=(str(clock.kml_path), clip.start.isoformat(),
-                                               width, height, str(frames_dir))) as ex:
+            with ProcessPoolExecutor(
+                max_workers=jobs, initializer=_init_worker,
+                initargs=(str(clock.kml_path), clip.start.isoformat(), width, height,
+                          str(frames_dir), str(style_path) if style_path else ""),
+            ) as ex:
                 for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
-                                chunksize=12):
+                                chunksize=8):
                     count += 1
-                    if count % 200 == 0:
+                    if count % 300 == 0:
                         print(f"  {clip.path.name} {count}/{total}", flush=True)
         else:
-            hud = HudRenderer(clock, width, height)
+            hud = DashboardHud(clock.kml_path, width, height, style_path)
             for f in range(total):
                 hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
-                if (f + 1) % 60 == 0:
-                    print(f"  {clip.path.name} {f + 1}/{total}", flush=True)
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            _ffmpeg(), "-y",
-            "-framerate", str(fps),
-            "-i", str(frames_dir / "%05d.png"),
-            "-c:v", "png",
-            str(out_path),
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True,
-                             encoding="utf-8", errors="ignore")
+        res = subprocess.run(
+            [_ffmpeg(), "-y", "-framerate", str(fps),
+             "-i", str(frames_dir / "%05d.png"), "-c:v", "png", str(out_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+        )
         if res.returncode != 0:
             raise RuntimeError(f"ffmpeg 合成失败: {out_path.name}\n{res.stderr[-2000:]}")
     return out_path
 
 
 def export_previews(clip: ClipInfo, clock: TrackClock, out_dir: Path,
-                    fps: int = 30, width: int = 1920, height: int = 1080,
+                    width: int, height: int, style_path: Path | None,
                     count: int = 3) -> List[Path]:
-    """把 HUD 叠到原视频的真实画面上，导出 JPG 预览。"""
+    """把仪表盘叠到原视频真实画面上，导出 JPG 预览。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    hud = HudRenderer(clock, width, height)
+    hud = DashboardHud(clock.kml_path, width, height, style_path)
     offset = (clip.start - clock.begin).total_seconds()
     paths: List[Path] = []
     for i in range(count):
@@ -358,13 +310,11 @@ def export_previews(clip: ClipInfo, clock: TrackClock, out_dir: Path,
         frame_path = out_dir / f"_tmp_{clip.path.stem}_{i}.png"
         subprocess.run(
             [_ffmpeg(), "-y", "-ss", f"{t:.3f}", "-i", str(clip.path),
-             "-frames:v", "1", "-vf", f"scale={width}:{height}",
-             str(frame_path)],
+             "-frames:v", "1", "-vf", f"scale={width}:{height}", str(frame_path)],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
         )
         base = Image.open(frame_path).convert("RGBA")
-        overlay = hud.frame(offset + t)
-        preview = Image.alpha_composite(base, overlay).convert("RGB")
+        preview = Image.alpha_composite(base, hud.frame(offset + t)).convert("RGB")
         jpg = out_dir / f"hud_preview_{clip.path.stem}_{i + 1}.jpg"
         preview.save(jpg, quality=90)
         frame_path.unlink(missing_ok=True)
@@ -382,11 +332,13 @@ def scan_clips(folder: Path) -> List[ClipInfo]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="短视频实时仪表盘 HUD 叠加层生成器")
+    ap = argparse.ArgumentParser(description="短视频实时仪表盘叠加层生成器")
     ap.add_argument("--folder", required=True, help="素材目录（含 KML 与短视频）")
     ap.add_argument("--kml", default="", help="KML 路径，默认取目录内第一个 .kml")
     ap.add_argument("--only", default="", help="只处理指定文件名，逗号分隔")
     ap.add_argument("--out-dir", default="", help="输出目录，默认 <folder>/_hud")
+    ap.add_argument("--style", default="",
+                    help="仪表盘样式来源（.kmlproj / 样式 json），默认取上次工程")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--height", type=int, default=1080)
@@ -397,17 +349,18 @@ def main() -> None:
     ap.add_argument("--preview-dir", default="", help="预览 JPG 输出目录（默认不导出）")
     args = ap.parse_args()
 
-    jobs = args.jobs or max(1, min(8, (os.cpu_count() or 4) // 2))
-
     folder = Path(args.folder)
     kml = Path(args.kml) if args.kml else next(folder.glob("*.kml"))
     out_dir = Path(args.out_dir) if args.out_dir else folder / "_hud"
     preview_dir = Path(args.preview_dir) if args.preview_dir else None
+    style_path = find_style_source(args.style)
+    jobs = args.jobs or max(1, min(8, (os.cpu_count() or 4) // 2))
 
     clock = TrackClock(kml)
     print(f"KML: {kml.name}")
     print(f"  起点: {clock.begin:%Y-%m-%d %H:%M:%S}  墙钟时长: {R.format_duration(clock.wall_s)}")
     print(f"  轨迹点: {len(clock.points)}  里程: {clock.dist[-1] / 1000:.2f} km")
+    print(f"  仪表盘样式: {style_path if style_path else 'Renderer 默认'}")
 
     clips = scan_clips(folder)
     if args.only:
@@ -421,8 +374,6 @@ def main() -> None:
     for clip in clips:
         end = clip.start + timedelta(seconds=clip.duration)
         in_range = end > clock.begin and clip.start < clock.begin + timedelta(seconds=clock.wall_s)
-        head = (f"\n{clip.path.name}  {clip.start:%H:%M:%S} → {end:%H:%M:%S}  "
-                f"{clip.duration:.1f}s  ({clip.start_source})")
         if args.list:
             mid = (clip.start - clock.begin).total_seconds() + clip.duration / 2
             _, dist_m, elev = clock.sample(mid)
@@ -430,22 +381,25 @@ def main() -> None:
                   f"{dist_m / 1000:5.2f} km  {elev:6.0f} m"
                   f"{'' if in_range else '  [超出轨迹范围]'}")
             continue
-        print(head + ("" if in_range else "  [超出轨迹时间范围]"))
+        print(f"\n{clip.path.name}  {clip.start:%H:%M:%S} → {end:%H:%M:%S}  "
+              f"{clip.duration:.1f}s  ({clip.start_source})"
+              f"{'' if in_range else '  [超出轨迹时间范围]'}")
 
         out = out_dir / f"{clip.path.stem}_hud.mov"
         if args.skip_existing and out.exists() and out.stat().st_size > 0:
             print(f"  跳过（已存在）: {out.name}")
             continue
         try:
-            out = render_clip(clip, clock, out, args.fps, args.width, args.height, jobs)
+            out = render_clip(clip, clock, out, args.fps, args.width, args.height,
+                              jobs, style_path)
         except Exception as exc:  # 单段失败不影响其余片段
             failures.append((clip.path.name, str(exc)))
             print(f"  ！渲染失败: {exc}")
             continue
         print(f"  → {out}  ({out.stat().st_size / 1024 / 1024:.1f} MB)")
         if preview_dir:
-            for p in export_previews(clip, clock, preview_dir, args.fps,
-                                     args.width, args.height):
+            for p in export_previews(clip, clock, preview_dir, args.width,
+                                     args.height, style_path):
                 print(f"  预览: {p}")
 
     if failures:
