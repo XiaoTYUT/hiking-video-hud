@@ -63,6 +63,10 @@ LAYOUT_9X16 = {
     "elev_title_scale": 1.35,
     "elev_stat_scale": 1.35,
     "elev_axis_scale": 1.10,
+    # 轨迹（不画地图，只画路线本身）：居中偏上，大小可调
+    "trajectory_scale": 0.55,
+    "trajectory_offset": (0.0, -20.0),
+    "node_font_size": 36,
     # 进度环在竖屏默认关闭（与 16:9 样式一致）
     "show_progress_ring": False,
 }
@@ -221,7 +225,8 @@ def apply_style(r: R.Renderer, cfg: dict) -> None:
     if "trajectory" in cfg:
         r.trajectory_offset = tuple(cfg["trajectory"].get("offset", r.trajectory_offset))
         r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
-    r.key_nodes = [tuple(n) for n in cfg.get("key_nodes", [])]
+    r.key_nodes = [tuple(n) for n in cfg["key_nodes"]] \
+        if "key_nodes" in cfg else r.key_nodes
 
     r.show_map = False          # 叠加层不画地图
     r.segments = None
@@ -248,6 +253,10 @@ class DashboardHud:
         if layout:
             apply_style(self.r, layout)
         self.r.show_map = False
+        # 轨迹图层：只画路线，不画地图
+        self.show_trajectory = True
+        if layout and "show_trajectory" in layout:
+            self.show_trajectory = bool(layout["show_trajectory"])
 
     def frame(self, t_since_begin: float) -> Image.Image:
         r = self.r
@@ -258,6 +267,8 @@ class DashboardHud:
         img = Image.new("RGBA", (r.width, r.height), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
 
+        if self.show_trajectory:
+            r._draw_track_layer(img, d, idx_f)
         r._draw_panel(
             d,
             R.interp_at(r.cum_ascent, idx_f),
