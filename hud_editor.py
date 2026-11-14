@@ -15,10 +15,11 @@ from pathlib import Path
 from PIL import Image
 from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
-                             QFileDialog, QGridLayout, QGroupBox, QHBoxLayout,
-                             QLabel, QListWidget, QListWidgetItem, QMainWindow,
-                             QMessageBox, QPushButton, QScrollArea, QSlider,
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
+                             QDoubleSpinBox, QFileDialog, QGridLayout,
+                             QGroupBox, QHBoxLayout, QLabel, QListWidget,
+                             QListWidgetItem, QMainWindow, QMessageBox,
+                             QPushButton, QScrollArea, QSlider, QTabWidget,
                              QTextEdit, QVBoxLayout, QWidget)
 
 import clip_hud as C
@@ -40,6 +41,29 @@ COMPONENTS = [
     ("elev", "海拔剖面", "show_elev_profile"),
     ("heart", "心率卡", "show_heart_card"),
 ]
+
+# 与横屏工程一致的仪表盘外观配置项（面板字段单独处理）
+PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里程",
+                     "当前配速", "运动耗时", "总耗时"]
+
+STYLE_KEYS = [
+    "panel_bg_w", "panel_bg_alpha_pct",
+    "trajectory_width", "node_font_size", "unvisited_color", "visited_color",
+    "start_color", "end_color", "node_color",
+    "gauge_style", "gauge_label_size", "gauge_value_size",
+    "gauge_edge_top_color", "gauge_edge_bottom_color",
+    "gauge_fill_alpha_pct", "gauge_brightness_pct",
+    "progress_ring_style", "ring_progress_color",
+    "elev_title_scale", "elev_stat_scale", "elev_axis_scale",
+    "hr_card_style", "hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
+    "hr_tau_down", "hr_alt_k", "hr_card_bg_color", "hr_card_bg_alpha",
+    "hr_card_border_color", "hr_card_border_alpha", "hr_card_radius",
+    "hr_pulse_scale", "hr_pulse_width", "hr_pulse_alpha", "hr_heart_scale",
+    "hr_label_size", "hr_value_size", "hr_unit_size", "hr_label_color",
+]
+
+HR_MODEL_KEYS = {"hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
+                 "hr_tau_down", "hr_alt_k"}
 
 
 class HudCanvas(QWidget):
@@ -279,6 +303,8 @@ class HudEditor(QMainWindow):
         self.fit = "crop"
         self.crop_x = 0.5
         self.rotate = 90
+        self._refreshers: list = []
+        self.field_checks: dict = {}
         # 每种画幅各自记住编辑结果
         self.layouts: dict[str, dict] = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
 
@@ -413,7 +439,10 @@ class HudEditor(QMainWindow):
             bv.addWidget(gb)
         bv.addStretch(1)
         scroll.setWidget(box)
-        rv.addWidget(scroll, 1)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(scroll, "布局")
+        self.tabs.addTab(self._build_style_tab(), "样式")
+        rv.addWidget(self.tabs, 1)
 
         for btn, slot in (("刷新预览", self._render_preview),
                           ("保存预设…", self._save_preset),
@@ -479,6 +508,7 @@ class HudEditor(QMainWindow):
         self.canvas.renderer = self.hud.r
         self.canvas.ratio = self.ratio
         self._sync_spins()
+        self._refresh_style()
 
     def _extract_base(self, clip: C.ClipInfo) -> None:
         width, height = C.RATIOS[self.ratio]
@@ -604,6 +634,196 @@ class HudEditor(QMainWindow):
             "hr_card_w": r.hr_card_w,
             "hr_card_h": r.hr_card_h,
         }
+        # 与横屏工程一致的完整外观参数
+        style = {}
+        for key in STYLE_KEYS:
+            val = getattr(r, key, None)
+            style[key] = list(val) if isinstance(val, tuple) else val
+        style["panel_fields"] = list(r.panel_fields)
+        self.layouts[self.ratio].update(style)
+
+    # ── 样式（与横屏工程一致的配置项）──
+    def _build_style_tab(self) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        box = QWidget()
+        bv = QVBoxLayout(box)
+
+        gb = QGroupBox("数据面板字段")
+        g = QGridLayout(gb)
+        for i, name in enumerate(PANEL_FIELD_NAMES):
+            chk = QCheckBox(name)
+            chk.toggled.connect(self._on_fields_changed)
+            g.addWidget(chk, i // 2, i % 2)
+            self.field_checks[name] = chk
+
+        def refresh_fields() -> None:
+            if not self.hud:
+                return
+            cur = set(self.hud.r.panel_fields)
+            for n, chk in self.field_checks.items():
+                chk.blockSignals(True)
+                chk.setChecked(n in cur)
+                chk.blockSignals(False)
+
+        self._refreshers.append(refresh_fields)
+        bv.addWidget(gb)
+
+        gb = QGroupBox("数据面板外观")
+        g = QGridLayout(gb)
+        self._add_spin(g, 0, "背景宽度", "panel_bg_w", 100, 1400, 10, 0)
+        self._add_spin(g, 1, "背景不透明度", "panel_bg_alpha_pct", 0, 100, 1, 0)
+        bv.addWidget(gb)
+
+        gb = QGroupBox("轨迹")
+        g = QGridLayout(gb)
+        self._add_spin(g, 0, "线宽", "trajectory_width", 2, 80, 1, 0)
+        self._add_spin(g, 1, "节点字号", "node_font_size", 8, 140, 1, 0)
+        self._add_color(g, 2, "未走", "unvisited_color")
+        self._add_color(g, 3, "已走", "visited_color")
+        self._add_color(g, 4, "起点", "start_color")
+        self._add_color(g, 5, "终点", "end_color")
+        self._add_color(g, 6, "节点", "node_color")
+        bv.addWidget(gb)
+
+        gb = QGroupBox("坡度仪")
+        g = QGridLayout(gb)
+        self._add_combo(g, 0, "样式", "gauge_style", ["arc", "card", "profile"])
+        self._add_spin(g, 1, "标签字号", "gauge_label_size", 6, 90, 1)
+        self._add_spin(g, 2, "数值字号", "gauge_value_size", 6, 120, 1)
+        self._add_color(g, 3, "上坡色", "gauge_edge_top_color")
+        self._add_color(g, 4, "下坡色", "gauge_edge_bottom_color")
+        self._add_spin(g, 5, "填充不透明度", "gauge_fill_alpha_pct", 0, 100, 1, 0)
+        self._add_spin(g, 6, "亮度", "gauge_brightness_pct", 0, 100, 1, 0)
+        bv.addWidget(gb)
+
+        gb = QGroupBox("进度环")
+        g = QGridLayout(gb)
+        self._add_combo(g, 0, "样式", "progress_ring_style", ["circle", "capsule"])
+        self._add_color(g, 1, "进度色", "ring_progress_color")
+        bv.addWidget(gb)
+
+        gb = QGroupBox("海拔剖面文字")
+        g = QGridLayout(gb)
+        self._add_spin(g, 0, "标题倍率", "elev_title_scale", 0.5, 3, 0.05, 2)
+        self._add_spin(g, 1, "统计倍率", "elev_stat_scale", 0.5, 3, 0.05, 2)
+        self._add_spin(g, 2, "刻度倍率", "elev_axis_scale", 0.5, 3, 0.05, 2)
+        bv.addWidget(gb)
+
+        gb = QGroupBox("心率卡")
+        g = QGridLayout(gb)
+        self._add_combo(g, 0, "样式", "hr_card_style", ["pulse", "ecg"])
+        self._add_spin(g, 1, "年龄", "hr_age", 10, 90, 1, 0)
+        self._add_spin(g, 2, "静息心率", "hr_rest", 35, 110, 1, 0)
+        self._add_spin(g, 3, "最大摄氧量", "hr_vo2max", 20, 80, 1, 0)
+        self._add_spin(g, 4, "心率上升常数", "hr_tau_up", 1, 300, 1, 0)
+        self._add_spin(g, 5, "心率下降常数", "hr_tau_down", 1, 300, 1, 0)
+        self._add_spin(g, 6, "海拔修正", "hr_alt_k", -2, 10, 0.1, 2)
+        self._add_color(g, 7, "卡片底色", "hr_card_bg_color")
+        self._add_spin(g, 8, "底色不透明度", "hr_card_bg_alpha", 0, 100, 1, 0)
+        self._add_color(g, 9, "边框色", "hr_card_border_color")
+        self._add_spin(g, 10, "边框不透明度", "hr_card_border_alpha", 0, 100, 1, 0)
+        self._add_spin(g, 11, "圆角", "hr_card_radius", 0, 80, 1, 0)
+        self._add_spin(g, 12, "脉冲尺寸", "hr_pulse_scale", 20, 300, 5, 0)
+        self._add_spin(g, 13, "脉冲线宽", "hr_pulse_width", 0.5, 12, 0.1, 1)
+        self._add_spin(g, 14, "脉冲透明度", "hr_pulse_alpha", 0, 100, 1, 0)
+        self._add_spin(g, 15, "心形尺寸", "hr_heart_scale", 20, 300, 5, 0)
+        self._add_spin(g, 16, "标签字号", "hr_label_size", 4, 40, 0.5, 1)
+        self._add_spin(g, 17, "数值字号", "hr_value_size", 6, 100, 1, 1)
+        self._add_spin(g, 18, "单位字号", "hr_unit_size", 3, 40, 0.5, 1)
+        self._add_color(g, 19, "标签颜色", "hr_label_color")
+        bv.addWidget(gb)
+
+        bv.addStretch(1)
+        scroll.setWidget(box)
+        return scroll
+
+    def _add_spin(self, grid: QGridLayout, row: int, label: str, attr: str,
+                  lo: float, hi: float, step: float, decimals: float = 1) -> None:
+        grid.addWidget(QLabel(label), row, 0)
+        sp = QDoubleSpinBox()
+        sp.setRange(lo, hi)
+        sp.setSingleStep(step)
+        sp.setDecimals(int(decimals))
+        sp.setFixedWidth(96)
+        sp.valueChanged.connect(lambda v, a=attr: self._style_set(a, v))
+        grid.addWidget(sp, row, 1)
+
+        def refresh() -> None:
+            if not self.hud:
+                return
+            sp.blockSignals(True)
+            sp.setValue(float(getattr(self.hud.r, attr)))
+            sp.blockSignals(False)
+
+        self._refreshers.append(refresh)
+
+    def _add_color(self, grid: QGridLayout, row: int, label: str,
+                   attr: str) -> None:
+        grid.addWidget(QLabel(label), row, 0)
+        btn = QPushButton()
+        btn.setFixedWidth(96)
+        btn.clicked.connect(lambda _=False, a=attr: self._pick_color(a))
+        grid.addWidget(btn, row, 1)
+
+        def refresh() -> None:
+            if not self.hud:
+                return
+            c = tuple(getattr(self.hud.r, attr))
+            btn.setText("#%02x%02x%02x" % c)
+            btn.setStyleSheet(f"background:rgb({c[0]},{c[1]},{c[2]});"
+                              f"color:#fff;border:1px solid #555")
+
+        self._refreshers.append(refresh)
+
+    def _add_combo(self, grid: QGridLayout, row: int, label: str,
+                   attr: str, items: list) -> None:
+        grid.addWidget(QLabel(label), row, 0)
+        cmb = QComboBox()
+        cmb.addItems(items)
+        cmb.setFixedWidth(96)
+        cmb.currentTextChanged.connect(lambda v, a=attr: self._style_set(a, v))
+        grid.addWidget(cmb, row, 1)
+
+        def refresh() -> None:
+            if not self.hud:
+                return
+            cmb.blockSignals(True)
+            cmb.setCurrentText(str(getattr(self.hud.r, attr)))
+            cmb.blockSignals(False)
+
+        self._refreshers.append(refresh)
+
+    def _refresh_style(self) -> None:
+        if not self.hud:
+            return
+        for fn in self._refreshers:
+            fn()
+
+    def _style_set(self, attr: str, val) -> None:
+        if not self.hud:
+            return
+        setattr(self.hud.r, attr, val)
+        if attr in HR_MODEL_KEYS:
+            self.hud.r.hr_recompute()
+        self._schedule()
+
+    def _on_fields_changed(self) -> None:
+        if not self.hud:
+            return
+        self.hud.r.panel_fields = [n for n in PANEL_FIELD_NAMES
+                                   if self.field_checks[n].isChecked()]
+        self._schedule()
+
+    def _pick_color(self, attr: str) -> None:
+        if not self.hud:
+            return
+        col = QColorDialog.getColor(QColor(*getattr(self.hud.r, attr)), self,
+                                    "选择颜色")
+        if col.isValid():
+            setattr(self.hud.r, attr, (col.red(), col.green(), col.blue()))
+            self._refresh_style()
+            self._schedule()
 
     def _switch_ratio(self, ratio: str) -> None:
         self._capture_layout()
@@ -707,6 +927,9 @@ def main() -> None:
                     win.list_clips.setCurrentRow(i)
                     break
         app.processEvents()
+        if "--shot-tab" in args:
+            win.tabs.setCurrentIndex(int(args[args.index("--shot-tab") + 1]))
+            app.processEvents()
         win.grab().save(str(out))
         return
     sys.exit(app.exec_())
