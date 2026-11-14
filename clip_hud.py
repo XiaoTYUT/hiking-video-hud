@@ -34,6 +34,39 @@ STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
               "seg_traj_style", "segments", "use_segments", "render_scale",
               "show_map", "map", "trajectory", "panel", "key_nodes"}
 
+# 画幅预设：9:16 只服务短视频叠加，完整轨迹视频仍走 16:9
+RATIOS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
+
+# 9:16 竖屏布局：只覆盖位置/尺寸/字号，配色与数据项沿用 16:9 样式
+LAYOUT_9X16 = {
+    # 数据面板：左上
+    "panel_pos": (40.0, 120.0),
+    "panel_scale": 1.15,
+    # 坡度仪：右上（半圆弧顶部按 16:9 习惯略微出血）
+    "show_slope_gauge": True,
+    "slope_gauge_pos": (760.0, 10.0),
+    "slope_gauge_size": 300.0,
+    "gauge_label_size": 28.0,
+    "gauge_value_size": 27.0,
+    "gauge_label_dy": -60.0,
+    "gauge_value_dy": -57.0,
+    # 心率卡：左中下
+    "show_heart_card": True,
+    "hr_card_pos": (40.0, 1230.0),
+    "hr_card_w": 300.0,
+    "hr_card_h": 165.0,
+    # 海拔剖面：底部整幅（下方留 160px 给字幕）
+    "show_elev_profile": True,
+    "elev_profile_pos": (60.0, 1460.0),
+    "elev_profile_w": 960.0,
+    "elev_profile_h": 270.0,
+    "elev_title_scale": 1.35,
+    "elev_stat_scale": 1.35,
+    "elev_axis_scale": 1.10,
+    # 进度环在竖屏默认关闭（与 16:9 样式一致）
+    "show_progress_ring": False,
+}
+
 
 # ─────────────────────── 视频探测 ───────────────────────
 
@@ -200,11 +233,20 @@ class DashboardHud:
     """只复用 Renderer 的仪表盘组件，不画地图、不画轨迹。"""
 
     def __init__(self, kml_path: Path, width: int, height: int,
-                 style_source: Path | None = None):
+                 style_source: Path | None = None,
+                 layout: dict | None = None):
         self.r = R.Renderer(kml_path, width, height)
         self.clock = TrackClock(kml_path)
+        # 先套基础外观（上次工程），再把显式样式与画幅布局叠加在上面，
+        # 这样 9:16 布局只改位置/尺寸、仍沿用 16:9 调好的配色与数据项。
+        base = find_style_source()
+        if base and base.exists():
+            apply_style(self.r, json.loads(base.read_text(encoding="utf-8")))
         if style_source and style_source.exists():
-            apply_style(self.r, json.loads(style_source.read_text(encoding="utf-8")))
+            if not base or style_source.resolve() != base.resolve():
+                apply_style(self.r, json.loads(style_source.read_text(encoding="utf-8")))
+        if layout:
+            apply_style(self.r, layout)
         self.r.show_map = False
 
     def frame(self, t_since_begin: float) -> Image.Image:
@@ -246,9 +288,9 @@ _WORKER: dict = {}
 
 
 def _init_worker(kml_path: str, start_iso: str, width: int, height: int,
-                 frames_dir: str, style_path: str) -> None:
+                 frames_dir: str, style_path: str, layout: dict | None) -> None:
     hud = DashboardHud(Path(kml_path), width, height,
-                       Path(style_path) if style_path else None)
+                       Path(style_path) if style_path else None, layout)
     _WORKER["hud"] = hud
     _WORKER["offset"] = (datetime.fromisoformat(start_iso) - hud.clock.begin).total_seconds()
     _WORKER["dir"] = Path(frames_dir)
@@ -261,31 +303,43 @@ def _render_one(task: Tuple[int, int]) -> int:
     return f
 
 
-def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
-                fps: int, width: int, height: int, jobs: int,
-                style_path: Path | None) -> Path:
+def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
+                  fps: int, width: int, height: int, jobs: int,
+                  style_path: Path | None, layout: dict | None = None) -> int:
+    """把整段视频的 HUD 逐帧渲染成透明 PNG，返回帧数。"""
     offset = (clip.start - clock.begin).total_seconds()
     total = max(1, int(round(clip.duration * fps)))
+    frames_dir.mkdir(parents=True, exist_ok=True)
 
+    if jobs > 1:
+        count = 0
+        with ProcessPoolExecutor(
+            max_workers=jobs, initializer=_init_worker,
+            initargs=(str(clock.kml_path), clip.start.isoformat(), width, height,
+                      str(frames_dir), str(style_path) if style_path else "",
+                      layout),
+        ) as ex:
+            for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
+                            chunksize=8):
+                count += 1
+                if count % 300 == 0:
+                    print(f"  {clip.path.name} {count}/{total}", flush=True)
+    else:
+        hud = DashboardHud(clock.kml_path, width, height, style_path, layout)
+        for f in range(total):
+            hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
+    return total
+
+
+def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
+                fps: int, width: int, height: int, jobs: int,
+                style_path: Path | None,
+                layout: dict | None = None) -> Path:
+    """输出透明背景的 PNG alpha MOV 叠加层。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
-        if jobs > 1:
-            count = 0
-            with ProcessPoolExecutor(
-                max_workers=jobs, initializer=_init_worker,
-                initargs=(str(clock.kml_path), clip.start.isoformat(), width, height,
-                          str(frames_dir), str(style_path) if style_path else ""),
-            ) as ex:
-                for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
-                                chunksize=8):
-                    count += 1
-                    if count % 300 == 0:
-                        print(f"  {clip.path.name} {count}/{total}", flush=True)
-        else:
-            hud = DashboardHud(clock.kml_path, width, height, style_path)
-            for f in range(total):
-                hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
-
+        render_frames(clip, clock, frames_dir, fps, width, height, jobs,
+                      style_path, layout)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
             [_ffmpeg(), "-y", "-framerate", str(fps),
@@ -297,20 +351,55 @@ def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
     return out_path
 
 
+def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
+              fps: int, width: int, height: int, jobs: int,
+              style_path: Path | None, layout: dict | None = None) -> Path:
+    """把 HUD 直接烧录进原片，输出带声音的完整新视频（H.264/AAC）。"""
+    with tempfile.TemporaryDirectory() as td:
+        frames_dir = Path(td)
+        render_frames(clip, clock, frames_dir, fps, width, height, jobs,
+                      style_path, layout)
+
+        # 竖屏等尺寸不一致时按「铺满裁切」变换原片，避免拉伸变形
+        if (width, height) != (clip.width, clip.height):
+            base = (f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                    f"crop={width}:{height},setsar=1[b];[b][1:v]overlay=0:0:format=auto[v]")
+        else:
+            base = "[0:v][1:v]overlay=0:0:format=auto[v]"
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [_ffmpeg(), "-y", "-i", str(clip.path),
+             "-framerate", str(fps), "-i", str(frames_dir / "%05d.png"),
+             "-filter_complex", base,
+             "-map", "[v]", "-map", "0:a?",
+             "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+             "-movflags", "+faststart", str(out_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg 烧录失败: {out_path.name}\n{res.stderr[-2000:]}")
+    return out_path
+
+
 def export_previews(clip: ClipInfo, clock: TrackClock, out_dir: Path,
                     width: int, height: int, style_path: Path | None,
-                    count: int = 3) -> List[Path]:
+                    count: int = 3, layout: dict | None = None) -> List[Path]:
     """把仪表盘叠到原视频真实画面上，导出 JPG 预览。"""
     out_dir.mkdir(parents=True, exist_ok=True)
-    hud = DashboardHud(clock.kml_path, width, height, style_path)
+    hud = DashboardHud(clock.kml_path, width, height, style_path, layout)
     offset = (clip.start - clock.begin).total_seconds()
+    # 尺寸不一致时铺满裁切（竖屏预览不能拉伸变形）
+    vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+          f"crop={width}:{height},setsar=1")
     paths: List[Path] = []
     for i in range(count):
         t = clip.duration * (i + 1) / (count + 1)
         frame_path = out_dir / f"_tmp_{clip.path.stem}_{i}.png"
         subprocess.run(
             [_ffmpeg(), "-y", "-ss", f"{t:.3f}", "-i", str(clip.path),
-             "-frames:v", "1", "-vf", f"scale={width}:{height}", str(frame_path)],
+             "-frames:v", "1", "-vf", vf, str(frame_path)],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
         )
         base = Image.open(frame_path).convert("RGBA")
@@ -340,27 +429,42 @@ def main() -> None:
     ap.add_argument("--style", default="",
                     help="仪表盘样式来源（.kmlproj / 样式 json），默认取上次工程")
     ap.add_argument("--fps", type=int, default=30)
-    ap.add_argument("--width", type=int, default=1920)
-    ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--ratio", default="16:9", choices=list(RATIOS),
+                    help="画幅：16:9 横屏 / 9:16 竖屏（仅短视频叠加）")
+    ap.add_argument("--width", type=int, default=0, help="覆盖画幅宽度")
+    ap.add_argument("--height", type=int, default=0, help="覆盖画幅高度")
+    ap.add_argument("--bake", action="store_true",
+                    help="把仪表盘烧录进原片，输出完整新视频（带声音），而不是透明叠加层")
     ap.add_argument("--jobs", type=int, default=0,
                     help="并行渲染进程数，默认 CPU 核数一半（最多 8）")
     ap.add_argument("--skip-existing", action="store_true", help="跳过已生成的输出")
     ap.add_argument("--list", action="store_true", help="只打印同步清单，不渲染")
     ap.add_argument("--preview-dir", default="", help="预览 JPG 输出目录（默认不导出）")
+    ap.add_argument("--preview-only", action="store_true",
+                    help="只导出叠加后的预览 JPG，不渲染视频")
     args = ap.parse_args()
 
     folder = Path(args.folder)
     kml = Path(args.kml) if args.kml else next(folder.glob("*.kml"))
     out_dir = Path(args.out_dir) if args.out_dir else folder / "_hud"
     preview_dir = Path(args.preview_dir) if args.preview_dir else None
+    if args.preview_only and preview_dir is None:
+        preview_dir = folder / "_hud_preview"
     style_path = find_style_source(args.style)
     jobs = args.jobs or max(1, min(8, (os.cpu_count() or 4) // 2))
+    width, height = RATIOS[args.ratio]
+    width = args.width or width
+    height = args.height or height
+    layout = LAYOUT_9X16 if args.ratio == "9:16" else None
 
     clock = TrackClock(kml)
     print(f"KML: {kml.name}")
     print(f"  起点: {clock.begin:%Y-%m-%d %H:%M:%S}  墙钟时长: {R.format_duration(clock.wall_s)}")
     print(f"  轨迹点: {len(clock.points)}  里程: {clock.dist[-1] / 1000:.2f} km")
-    print(f"  仪表盘样式: {style_path if style_path else 'Renderer 默认'}")
+    print(f"  画幅: {args.ratio} {width}×{height}"
+          f"{'（烧录完整视频）' if args.bake else '（透明叠加层）'}")
+    print(f"  仪表盘样式: {style_path if style_path else 'Renderer 默认'}"
+          f"{' + 9:16 布局' if layout else ''}")
 
     clips = scan_clips(folder)
     if args.only:
@@ -385,21 +489,29 @@ def main() -> None:
               f"{clip.duration:.1f}s  ({clip.start_source})"
               f"{'' if in_range else '  [超出轨迹时间范围]'}")
 
-        out = out_dir / f"{clip.path.stem}_hud.mov"
+        suffix = (f"_hud_{args.ratio.replace(':', 'x')}.mp4" if args.bake
+                  else "_hud.mov")
+        out = out_dir / f"{clip.path.stem}{suffix}"
+        if args.preview_only:
+            for p in export_previews(clip, clock, preview_dir, width,
+                                     height, style_path, layout=layout):
+                print(f"  预览: {p}")
+            continue
         if args.skip_existing and out.exists() and out.stat().st_size > 0:
             print(f"  跳过（已存在）: {out.name}")
             continue
         try:
-            out = render_clip(clip, clock, out, args.fps, args.width, args.height,
-                              jobs, style_path)
+            renderer_fn = bake_clip if args.bake else render_clip
+            out = renderer_fn(clip, clock, out, args.fps, width, height,
+                              jobs, style_path, layout)
         except Exception as exc:  # 单段失败不影响其余片段
             failures.append((clip.path.name, str(exc)))
             print(f"  ！渲染失败: {exc}")
             continue
         print(f"  → {out}  ({out.stat().st_size / 1024 / 1024:.1f} MB)")
         if preview_dir:
-            for p in export_previews(clip, clock, preview_dir, args.width,
-                                     args.height, style_path):
+            for p in export_previews(clip, clock, preview_dir, width,
+                                     height, style_path, layout=layout):
                 print(f"  预览: {p}")
 
     if failures:
