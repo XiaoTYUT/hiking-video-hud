@@ -5775,12 +5775,72 @@ def _setup_crash_log():
     # faulthandler 已兜底原生栈，足够定位
 
 
+def _build_startup_dialog() -> QDialog:
+    """启动模式选择：完整轨迹仪表盘 / 逐段视频小仪表盘。"""
+    dlg = QDialog()
+    dlg.setWindowTitle("KML 轨迹视频")
+    dlg.setMinimumWidth(480)
+    dlg.setStyleSheet(
+        "QDialog{background:#ffffff;}"
+        "QLabel#title{font-size:18px;font-weight:600;color:#1f2328;}"
+        "QLabel#hint{font-size:12px;color:#6b7280;}"
+        "QPushButton{text-align:left;padding:16px 18px;font-size:15px;"
+        "border:1px solid #d0d7de;border-radius:10px;background:#f6f8fa;"
+        "color:#1f2328;}"
+        "QPushButton:hover{background:#eef4ff;border-color:#5a8dee;}"
+    )
+    lay = QVBoxLayout(dlg)
+    lay.setContentsMargins(28, 24, 28, 22)
+    lay.setSpacing(12)
+
+    title = QLabel("请选择要生成的内容")
+    title.setObjectName("title")
+    lay.addWidget(title)
+
+    hint = QLabel("完整仪表盘用于整条轨迹的成片；小仪表盘用于素材文件夹里逐段短视频")
+    hint.setObjectName("hint")
+    lay.addWidget(hint)
+    lay.addSpacing(6)
+
+    dlg.mode = "cancel"
+
+    def pick(mode: str) -> None:
+        dlg.mode = mode
+        dlg.accept()
+
+    btn_full = QPushButton("生成完整仪表盘    ·    整条轨迹 16:9 横屏视频")
+    btn_full.clicked.connect(lambda: pick("full"))
+    lay.addWidget(btn_full)
+
+    btn_clip = QPushButton("为每个视频生成小仪表盘    ·    9:16 / 16:9 烧录成片")
+    btn_clip.clicked.connect(lambda: pick("clip"))
+    lay.addWidget(btn_clip)
+
+    return dlg
+
+
+def _choose_startup_mode() -> str:
+    dlg = _build_startup_dialog()
+    dlg.exec_()
+    return dlg.mode
+
+
 def main():
     import multiprocessing
     multiprocessing.freeze_support()   # 打包后多进程渲染子进程必需
     _setup_crash_log()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+
+    mode = _choose_startup_mode()
+    if mode == "cancel":
+        return
+    if mode == "clip":
+        from hud_editor import HudEditor
+        win = HudEditor()
+        win.show()
+        sys.exit(app.exec_())
+
     win = MainWindow()
     win.show()
     # 启动时自动打开上次工程（若有）；否则保持空画布等用户操作
