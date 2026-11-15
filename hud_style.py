@@ -21,7 +21,9 @@ PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里�
 STYLE_GROUPS = [
     ("数据面板外观", [
         ("panel_bg_w", "背景宽度", "num", 100, 1400, 10, 0),
+        ("panel_bg_pad", "背景外扩", "num", 0, 200, 1, 0),
         ("panel_bg_alpha_pct", "背景不透明度", "num", 0, 100, 1, 0),
+        ("panel_bg_color", "背景颜色", "color"),
     ]),
     ("轨迹", [
         ("trajectory_width", "线宽", "num", 2, 80, 1, 0),
@@ -40,6 +42,8 @@ STYLE_GROUPS = [
         ("gauge_edge_bottom_color", "下坡色", "color"),
         ("gauge_fill_alpha_pct", "填充不透明度", "num", 0, 100, 1, 0),
         ("gauge_brightness_pct", "亮度", "num", 0, 100, 1, 0),
+        ("gauge_label_dy", "标签偏移", "num", -300, 300, 1, 0),
+        ("gauge_value_dy", "数值偏移", "num", -300, 300, 1, 0),
     ]),
     ("进度环", [
         ("progress_ring_style", "样式", "combo", ["circle", "capsule"]),
@@ -89,30 +93,46 @@ STYLE_DEFAULTS_PATH = (Path(os.environ.get("APPDATA", "")) / "KmlPath"
                        / "style_defaults.json")
 
 
-def apply_style(r, cfg: dict) -> None:
-    """把工程/样式文件里的仪表盘参数套到 Renderer 上（与 GUI 所见一致）。"""
+def apply_style(r, cfg: dict, overlay: bool = False,
+                key_nodes: bool = False) -> None:
+    """把工程/样式文件里的仪表盘参数套到 Renderer 上（与 GUI 所见一致）。
+
+    overlay=True：只覆盖外观配置（STYLE_KEYS / panel_fields），
+    不动各组件位置、显隐与分段。两种仪表盘共用一份外观配置时用，
+    避免把 16:9 的布局套到 9:16 竖屏上。
+    key_nodes=True：同时套用 cfg 里的关键节点（调用方需确认属于同一份 KML）。
+    """
     for key, val in cfg.items():
         if key in STYLE_SKIP:
             continue
         attr = STYLE_ALIASES.get(key, key)
+        if overlay and attr not in STYLE_KEYS:
+            continue
         if not hasattr(r, attr):
             continue
         if isinstance(val, list) and val and all(isinstance(x, int) for x in val):
             val = tuple(val)
         setattr(r, attr, val)
 
-    if "panel" in cfg:
-        r.panel_pos = tuple(cfg["panel"].get("pos", r.panel_pos))
-        r.panel_scale = cfg["panel"].get("scale", r.panel_scale)
-    if "trajectory" in cfg:
-        r.trajectory_offset = tuple(cfg["trajectory"].get("offset", r.trajectory_offset))
-        r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
-    r.key_nodes = [tuple(n) for n in cfg["key_nodes"]] \
-        if "key_nodes" in cfg else r.key_nodes
+    if overlay:
+        if "panel_fields" in cfg:
+            r.panel_fields = list(cfg["panel_fields"])
+    else:
+        if "panel" in cfg:
+            r.panel_pos = tuple(cfg["panel"].get("pos", r.panel_pos))
+            r.panel_scale = cfg["panel"].get("scale", r.panel_scale)
+        if "trajectory" in cfg:
+            r.trajectory_offset = tuple(cfg["trajectory"].get("offset", r.trajectory_offset))
+            r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
 
-    r.show_map = False          # 叠加层不画地图
-    r.segments = None
-    r.use_segments = False
+    if key_nodes and "key_nodes" in cfg:
+        r.key_nodes = [(str(n[0]), float(n[1]), float(n[2]))
+                       for n in (cfg["key_nodes"] or [])]
+
+    if not overlay:
+        r.show_map = False          # 叠加层不画地图
+        r.segments = None
+        r.use_segments = False
     r.hr_recompute()
 
 
@@ -124,6 +144,9 @@ def capture_style(r) -> dict:
         if val is None:
             continue
         out[key] = list(val) if isinstance(val, tuple) else val
+    # 关键节点属于轨迹配置，但只对同一份 KML 有意义，配 key_nodes_kml 标记
+    out["key_nodes"] = [[str(n[0]), float(n[1]), float(n[2])]
+                        for n in (getattr(r, "key_nodes", None) or [])]
     return out
 
 
@@ -136,6 +159,11 @@ def load_style() -> dict:
 
 
 def _write(data: dict) -> None:
+    # 线宽两种写法（line_width / trajectory_width）保持同步，谁写都一致
+    if "line_width" in data:
+        data["trajectory_width"] = data["line_width"]
+    elif "trajectory_width" in data:
+        data["line_width"] = data["trajectory_width"]
     try:
         STYLE_DEFAULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         STYLE_DEFAULTS_PATH.write_text(
@@ -154,3 +182,54 @@ def merge_style(data: dict) -> None:
     merged = load_style()
     merged.update(data)
     _write(merged)
+
+
+def key_nodes_for(kml_path, data: dict | None = None) -> list | None:
+    """共享样式里属于这份 KML 的关键节点。
+
+    关键节点是经纬度，只对生成它的那份 KML 有效；KML 文件名不一致时
+    返回 None（保持当前 renderer 的节点不变），避免把别的轨迹的标注套过来。
+    """
+    if not kml_path:
+        return None
+    data = load_style() if data is None else data
+    if "key_nodes" not in data:
+        return None
+    tag = str(data.get("key_nodes_kml") or "")
+    if not tag or Path(tag).name != Path(kml_path).name:
+        return None
+    return data.get("key_nodes") or []
+
+
+def set_key_nodes(kml_path, nodes) -> None:
+    """把关键节点写进共享样式，并记下它属于哪份 KML。"""
+    if not kml_path:
+        return
+    merged = load_style()
+    merged["key_nodes"] = [[str(n[0]), float(n[1]), float(n[2])]
+                           for n in (nodes or [])]
+    merged["key_nodes_kml"] = Path(kml_path).name
+    _write(merged)
+
+
+def style_overrides(kml_path) -> dict:
+    """取出共享样式里可跨画幅复用的部分，用于覆盖工程自带的旧外观。
+
+    只含外观键与数据项；关键节点仅在 KML 同名时加入。
+    """
+    data = load_style()
+    out: dict = {}
+    for key in STYLE_KEYS:
+        if key in data:
+            out[key] = data[key]
+    if "panel_fields" in data:
+        out["panel_fields"] = data["panel_fields"]
+    # 线宽在完整工程里叫 line_width，统一两种写法，谁读到都能用
+    if "trajectory_width" in out:
+        out.setdefault("line_width", out["trajectory_width"])
+    if "line_width" in data:
+        out["line_width"] = data["line_width"]
+    nodes = key_nodes_for(kml_path, data)
+    if nodes is not None:
+        out["key_nodes"] = nodes
+    return out

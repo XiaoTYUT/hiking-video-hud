@@ -90,11 +90,6 @@ _STYLE_EXCLUDED_KEYS = {
 }
 
 
-def load_style_defaults() -> dict:
-    """读取上次保存的公共外观设置；不存在或损坏时返回空 dict。"""
-    return HS.load_style()
-
-
 def _style_payload(project_data: dict) -> dict:
     """从工程数据里剔出与具体轨迹绑定的字段，只留公共外观设置。"""
     return {k: v for k, v in project_data.items()
@@ -102,8 +97,16 @@ def _style_payload(project_data: dict) -> dict:
 
 
 def save_style_defaults(project_data: dict) -> None:
-    """把当前工程数据里的公共外观设置存盘，供下次新建工程继承。"""
-    HS.save_style(_style_payload(project_data))
+    """把当前工程数据里的公共外观设置存盘，供下次新建工程继承。
+
+    用合并写入而不是整份覆盖：小仪表盘写进去的关键节点等配置不会被抹掉，
+    两种仪表盘始终保持同一份外观配置。
+    """
+    HS.merge_style(_style_payload(project_data))
+    kml_path = project_data.get("kml_path")
+    nodes = project_data.get("key_nodes")
+    if kml_path and nodes is not None:
+        HS.set_key_nodes(kml_path, nodes)
 
 
 def _convert_legacy_global_to_project(old: dict) -> dict:
@@ -2831,6 +2834,10 @@ class MainWindow(QMainWindow):
         self._seg_traj_style: str = _TRAJ_STYLE_GLOBAL
         # 加载工程期间置 True：抑制 _sync/_mark_dirty 把"恢复布局"误判为用户改动
         self._loading: bool = False
+        # 改动后防抖写共享样式：短视频仪表盘随后读取即同步同一套配置
+        self._style_sync_timer = QTimer(self)
+        self._style_sync_timer.setSingleShot(True)
+        self._style_sync_timer.timeout.connect(self._sync_shared_style)
         self.trajectory_item: DraggablePathItem | None = None
         self.panel_item: DataPanelItem | None = None
         self.map_item: MapPanelItem | None = None
@@ -2935,9 +2942,17 @@ class MainWindow(QMainWindow):
         """标记工程有未保存改动并刷新标题。加载期间不触发。"""
         if self._loading:
             return
+        # 共享外观同步：停手 0.8 秒后写入，小仪表盘下次读取即同步
+        self._style_sync_timer.start(800)
         if not self._project_dirty:
             self._project_dirty = True
             self._update_title()
+
+    def _sync_shared_style(self):
+        """把当前外观与关键节点写进共享样式文件（两种仪表盘共用）。"""
+        if self.renderer is None:
+            return
+        save_style_defaults(self._collect_project_data())
 
     # ── 右侧 Dock ──
 
@@ -4606,9 +4621,9 @@ class MainWindow(QMainWindow):
         path = path.strip()
         if not path:
             return
-        # 新建工程沿用上次的公共外观设置（颜色/样式/位置参数），
-        # 但关键节点、分段、时长帧率等与具体轨迹绑定的字段不继承
-        style = load_style_defaults()
+        # 新建工程沿用共享外观设置（颜色/样式/数据项），关键节点只在
+        # 同一份 KML 时继承；分段、时长帧率等与具体轨迹绑定的字段不继承
+        style = HS.style_overrides(path)
         if not style and self.renderer is not None:
             # 首次使用（还没有存档）：直接沿用当前会话的公共外观设置
             style = _style_payload(self._collect_project_data())
@@ -4667,6 +4682,12 @@ class MainWindow(QMainWindow):
                 return   # 用户放弃
             data["kml_path"] = new_kml.strip()
             kml_path = data["kml_path"]
+        # 共享样式覆盖工程里的旧外观：在短视频仪表盘里改过的颜色/字号/数据项
+        # （以及同一份 KML 的关键节点）打开工程时立即生效
+        shared = HS.style_overrides(kml_path)
+        if shared:
+            data = dict(data)
+            data.update(shared)
         # 同步 GUI 控件初值 + 恢复布局（_loading 抑制 _sync/_mark_dirty 误触）
         self._loading = True
         try:

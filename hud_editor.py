@@ -17,10 +17,10 @@ from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QDoubleSpinBox, QFileDialog, QGridLayout,
-                             QGroupBox, QHBoxLayout, QLabel, QListWidget,
-                             QListWidgetItem, QMainWindow, QMessageBox,
-                             QPushButton, QScrollArea, QSlider, QTabWidget,
-                             QTextEdit, QVBoxLayout, QWidget)
+                             QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+                             QListWidget, QListWidgetItem, QMainWindow,
+                             QMessageBox, QPushButton, QScrollArea, QSlider,
+                             QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
 import clip_hud as C
 import hud_style as HS
@@ -308,6 +308,10 @@ class HudEditor(QMainWindow):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._render_preview)
+        # 改动后防抖写共享样式：完整仪表盘下次打开工程即同步
+        self._style_timer = QTimer(self)
+        self._style_timer.setSingleShot(True)
+        self._style_timer.timeout.connect(self._sync_shared_style)
         QTimer.singleShot(0, self._restore_last_project)
 
     # ───────── UI ─────────
@@ -442,6 +446,27 @@ class HudEditor(QMainWindow):
                 grid.addWidget(sp, 1, col * 2 + 1)
             gv.addLayout(grid)
             bv.addWidget(gb)
+
+        # 关键节点：与完整仪表盘同一套轨迹配置（字号 / 颜色在“样式”页）
+        gb = QGroupBox("关键节点")
+        nv = QVBoxLayout(gb)
+        self.list_nodes = QListWidget()
+        self.list_nodes.setFixedHeight(92)
+        self.list_nodes.itemDoubleClicked.connect(lambda *_: self._rename_node())
+        nv.addWidget(self.list_nodes)
+        nrow = QHBoxLayout()
+        for text, slot in (("添加当前点", self._add_node),
+                           ("重命名", self._rename_node),
+                           ("删除", self._delete_node)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            nrow.addWidget(b)
+        nv.addLayout(nrow)
+        hint = QLabel("在当前片段中间帧位置添加标注点，与完整仪表盘共用同一份节点配置")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8b96a6;font-size:11px")
+        nv.addWidget(hint)
+        bv.addWidget(gb)
         bv.addStretch(1)
         scroll.setWidget(box)
         self.tabs = QTabWidget()
@@ -543,6 +568,7 @@ class HudEditor(QMainWindow):
         self.base_frame = None
         self.list_clips.clear()
         self.canvas.reset()
+        self.list_nodes.clear()
         self.layouts = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
         self.ratio, self.fit, self.crop_x, self.rotate = "9:16", "crop", 0.5, 90
         for wdg, val in ((self.cmb_ratio, "9:16"), (self.cmb_fit, "铺满裁切"),
@@ -691,6 +717,7 @@ class HudEditor(QMainWindow):
         self.canvas.ratio = self.ratio
         self._sync_spins()
         self._refresh_style()
+        self._refresh_nodes()
 
     def _extract_base(self, clip: C.ClipInfo) -> None:
         width, height = C.RATIOS[self.ratio]
@@ -733,6 +760,7 @@ class HudEditor(QMainWindow):
         self._capture_layout()
         self._sync_spins()
         self._timer.start(160)
+        self._style_timer.start(400)
 
     def _on_spin(self, key: str, attr: str) -> None:
         if not self.hud:
@@ -819,6 +847,81 @@ class HudEditor(QMainWindow):
         # 外观参数由 hud_style 统一采集，完整仪表盘用的也是这一份
         self.layouts[self.ratio].update(HS.capture_style(r))
 
+    # ── 关键节点（与完整仪表盘共用配置）──
+    def _refresh_nodes(self) -> None:
+        self.list_nodes.clear()
+        if not self.hud:
+            return
+        for name, lon, lat in self.hud.r.key_nodes:
+            item = QListWidgetItem(f"{name}    {lon:.5f}, {lat:.5f}")
+            self.list_nodes.addItem(item)
+
+    def _clip_track_point(self) -> tuple[float, float] | None:
+        """当前片段中间帧对应的轨迹坐标（用于添加关键节点）。"""
+        if not self.hud or not self.clips:
+            return None
+        row = self.list_clips.currentRow()
+        if row < 0 or row >= len(self.clips):
+            return None
+        offset = (self.clips[row].start
+                  - self.hud.clock.begin).total_seconds() + self.clip_mid
+        idx, _, _ = self.hud.clock.sample(offset)
+        idx = max(0, min(len(self.hud.r.points) - 1, int(round(idx))))
+        lon, lat = self.hud.r.points[idx][0], self.hud.r.points[idx][1]
+        return float(lon), float(lat)
+
+    def _add_node(self) -> None:
+        point = self._clip_track_point()
+        if point is None:
+            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
+            return
+        name, ok = QInputDialog.getText(
+            self, "添加关键节点", "节点名称：",
+            text=f"节点 {len(self.hud.r.key_nodes) + 1}")
+        if not ok or not name.strip():
+            return
+        self.hud.r.key_nodes = list(self.hud.r.key_nodes) + [
+            (name.strip(), point[0], point[1])]
+        self._refresh_nodes()
+        self._schedule()
+
+    def _rename_node(self) -> None:
+        if not self.hud:
+            return
+        row = self.list_nodes.currentRow()
+        if not (0 <= row < len(self.hud.r.key_nodes)):
+            return
+        name, lon, lat = self.hud.r.key_nodes[row]
+        new, ok = QInputDialog.getText(self, "重命名关键节点", "节点名称：",
+                                       text=name)
+        if not ok or not new.strip():
+            return
+        nodes = list(self.hud.r.key_nodes)
+        nodes[row] = (new.strip(), lon, lat)
+        self.hud.r.key_nodes = nodes
+        self._refresh_nodes()
+        self._schedule()
+
+    def _delete_node(self) -> None:
+        if not self.hud:
+            return
+        row = self.list_nodes.currentRow()
+        if not (0 <= row < len(self.hud.r.key_nodes)):
+            return
+        nodes = list(self.hud.r.key_nodes)
+        nodes.pop(row)
+        self.hud.r.key_nodes = nodes
+        self._refresh_nodes()
+        self._schedule()
+
+    def _sync_shared_style(self) -> None:
+        """把外观 + 关键节点写进共享样式，完整仪表盘随后读取即同步。"""
+        if not self.hud or not self.kml:
+            return
+        cfg = HS.capture_style(self.hud.r)
+        cfg["key_nodes_kml"] = self.kml.name
+        HS.merge_style(cfg)
+
     # ── 样式（与横屏工程一致的配置项）──
     def _build_style_tab(self) -> QScrollArea:
         scroll = QScrollArea()
@@ -869,11 +972,11 @@ class HudEditor(QMainWindow):
         return scroll
 
     def _save_global_style(self) -> None:
-        """把当前外观参数写进共享样式文件，完整仪表盘下次启动即生效。"""
+        """把当前外观参数与关键节点写进共享样式，完整仪表盘同步生效。"""
         if not self.hud:
             QMessageBox.information(self, "提示", "请先选择素材目录和片段")
             return
-        HS.merge_style(HS.capture_style(self.hud.r))
+        self._sync_shared_style()
         self.log.append(f"已同步全局样式：{HS.STYLE_DEFAULTS_PATH}")
 
     def _add_spin(self, grid: QGridLayout, row: int, label: str, attr: str,

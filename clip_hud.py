@@ -202,9 +202,9 @@ def find_style_source(explicit: str = "") -> Path | None:
     return None
 
 
-def apply_style(r: R.Renderer, cfg: dict) -> None:
+def apply_style(r: R.Renderer, cfg: dict, key_nodes: bool = False) -> None:
     """把工程文件里的仪表盘参数套到 Renderer 上（与 GUI 所见一致）。"""
-    HS.apply_style(r, cfg)
+    HS.apply_style(r, cfg, key_nodes=key_nodes)
 
 
 class DashboardHud:
@@ -224,7 +224,15 @@ class DashboardHud:
             if not base or style_source.resolve() != base.resolve():
                 apply_style(self.r, json.loads(style_source.read_text(encoding="utf-8")))
         if layout:
-            apply_style(self.r, layout)
+            # 布局来自本工程，关键节点属于同一份 KML，可以放心套用
+            apply_style(self.r, layout, key_nodes=True)
+        # 共享样式最后覆盖外观：在完整仪表盘里改一处，这里跟着生效；
+        # 位置/显隐仍按各画幅布局各自保存，互不干扰
+        shared = HS.load_style()
+        if shared:
+            nodes = HS.key_nodes_for(kml_path, shared)
+            HS.apply_style(self.r, shared, overlay=True,
+                           key_nodes=nodes is not None)
         self.r.show_map = False
         # 轨迹图层：只画路线，不画地图
         self.show_trajectory = True
