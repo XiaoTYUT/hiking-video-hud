@@ -3,6 +3,11 @@
 完整视频（app.py）和短视频叠加层（hud_editor.py / clip_hud.py）都从这里
 读取同一套配置项、同一份持久化文件（%APPDATA%\\KmlPath\\style_defaults.json），
 避免两套界面各存一份、改了一边另一边不生效。
+
+新增外观配置项的正确做法：只在 STYLE_GROUPS 里加一行（渲染器要先有同名
+属性）。小仪表盘的样式页、capture_style / apply_style / 共享文件读写都按
+STYLE_KEYS 自动遍历，不需要改第二处；完整仪表盘的设置窗口若想单独给控件，
+再在那里接线，但即使不接线，共享样式也会通过 apply_style 作用到渲染器。
 """
 
 from __future__ import annotations
@@ -172,43 +177,62 @@ def _write(data: dict) -> None:
         pass
 
 
-def save_style(data: dict) -> None:
-    """整份覆盖写入（完整仪表盘保存工程外观时用）。"""
-    _write(data)
-
-
 def merge_style(data: dict) -> None:
-    """只覆盖传入的配置项，保留其它外观设置（小仪表盘同步时用）。"""
+    """只覆盖传入的配置项，保留其它外观设置（小仪表盘同步时用）。
+
+    关键节点按 KML 分表存储：data 里带了 key_nodes + key_nodes_kml 时，
+    写进 key_nodes_by_kml[文件名]，不会顶掉其它素材目录的节点。
+    """
     merged = load_style()
+    kml_name = Path(str(data.get("key_nodes_kml") or "")).name
+    if kml_name and "key_nodes" in data:
+        by = merged.get("key_nodes_by_kml")
+        if not isinstance(by, dict):
+            by = {}
+        by[kml_name] = _nodes_list(data["key_nodes"])
+        merged["key_nodes_by_kml"] = by
     merged.update(data)
     _write(merged)
+
+
+def _nodes_list(nodes) -> list:
+    return [[str(n[0]), float(n[1]), float(n[2])] for n in (nodes or [])]
 
 
 def key_nodes_for(kml_path, data: dict | None = None) -> list | None:
     """共享样式里属于这份 KML 的关键节点。
 
-    关键节点是经纬度，只对生成它的那份 KML 有效；KML 文件名不一致时
+    关键节点是经纬度，只对生成它的那份 KML 有效；没有这份 KML 的记录时
     返回 None（保持当前 renderer 的节点不变），避免把别的轨迹的标注套过来。
     """
     if not kml_path:
         return None
     data = load_style() if data is None else data
-    if "key_nodes" not in data:
-        return None
-    tag = str(data.get("key_nodes_kml") or "")
-    if not tag or Path(tag).name != Path(kml_path).name:
-        return None
-    return data.get("key_nodes") or []
+    name = Path(kml_path).name
+    by = data.get("key_nodes_by_kml")
+    if isinstance(by, dict) and name in by:
+        return by[name] or []
+    # 兼容旧格式：只有一份 key_nodes + key_nodes_kml
+    if "key_nodes" in data:
+        tag = Path(str(data.get("key_nodes_kml") or "")).name
+        if tag == name:
+            return data.get("key_nodes") or []
+    return None
 
 
 def set_key_nodes(kml_path, nodes) -> None:
-    """把关键节点写进共享样式，并记下它属于哪份 KML。"""
+    """把关键节点写进共享样式（按 KML 文件名分表）。"""
     if not kml_path:
         return
+    name = Path(kml_path).name
     merged = load_style()
-    merged["key_nodes"] = [[str(n[0]), float(n[1]), float(n[2])]
-                           for n in (nodes or [])]
-    merged["key_nodes_kml"] = Path(kml_path).name
+    by = merged.get("key_nodes_by_kml")
+    if not isinstance(by, dict):
+        by = {}
+    by[name] = _nodes_list(nodes)
+    merged["key_nodes_by_kml"] = by
+    merged["key_nodes"] = by[name]
+    merged["key_nodes_kml"] = name
     _write(merged)
 
 

@@ -2949,10 +2949,17 @@ class MainWindow(QMainWindow):
             self._update_title()
 
     def _sync_shared_style(self):
-        """把当前外观与关键节点写进共享样式文件（两种仪表盘共用）。"""
+        """把渲染器上的全部外观参数与关键节点写进共享样式文件。
+
+        直接从 renderer 采集（HS.capture_style），不依赖各个设置控件，
+        以后新增任何一个外观配置项，两边都自动同步，不会漏掉。
+        """
         if self.renderer is None:
             return
-        save_style_defaults(self._collect_project_data())
+        cfg = HS.capture_style(self.renderer)
+        if self.current_kml_path:
+            cfg["key_nodes_kml"] = self.current_kml_path.name
+        HS.merge_style(cfg)
 
     # ── 右侧 Dock ──
 
@@ -4699,6 +4706,12 @@ class MainWindow(QMainWindow):
                 return
             # 恢复轨迹/面板/地图布局 + 关键节点 + 分段
             self._apply_state_dict(data)
+            # 兜底：把共享样式里的全部外观键直接套到 renderer（包括将来
+            # 新增、界面还没接线的配置项），保证两种仪表盘表现完全一致
+            if shared:
+                HS.apply_style(self.renderer, shared, overlay=True,
+                               key_nodes=("key_nodes" in shared))
+                self._refresh_style_items()
         finally:
             self._loading = False
         self.current_project_path = path
@@ -5128,6 +5141,30 @@ class MainWindow(QMainWindow):
             self.rb_segments.blockSignals(False)
         self._apply_segments_to_ui()
         self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+
+    def _refresh_style_items(self):
+        """外观参数被直接套到 renderer 后，刷新各预览项（不改位置）。"""
+        if self.renderer is None:
+            return
+        if self.trajectory_item is not None:
+            self.trajectory_item._apply_pen()
+            self.trajectory_item._sync()
+        if self.panel_item is not None:
+            self.panel_item._sync()
+        if self.gauge_item is not None:
+            gfw, gfh = gauge_footprint(self.renderer.gauge_style,
+                                       self.renderer.slope_gauge_size)
+            self.gauge_item.prepareGeometryChange()
+            self.gauge_item.setRect(0, 0, gfw, gfh)
+            self.gauge_item._sync()
+        if self.elev_item is not None:
+            self.elev_item.sync_layout()
+        if self.ring_item is not None:
+            self.ring_item.sync_layout()
+        if self.heart_item is not None:
+            self.heart_item.sync_layout()
+        self._rebuild_node_items()
+        self.view.viewport().update()
 
     def on_save_project(self):
         """保存工程：已保存过则覆盖，否则弹另存为。"""

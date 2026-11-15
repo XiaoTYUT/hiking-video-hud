@@ -233,7 +233,11 @@ class DashboardHud:
             shared = HS.load_style()
             if shared:
                 nodes = HS.key_nodes_for(kml_path, shared)
-                HS.apply_style(self.r, shared, overlay=True,
+                cfg = dict(shared)
+                if nodes is not None:
+                    # 用按 KML 解析出的节点覆盖文件里的“最近一份”，避免串项目
+                    cfg["key_nodes"] = nodes
+                HS.apply_style(self.r, cfg, overlay=True,
                                key_nodes=nodes is not None)
         self.r.show_map = False
         # 轨迹图层：只画路线，不画地图
