@@ -227,12 +227,14 @@ class DashboardHud:
             # 布局来自本工程，关键节点属于同一份 KML，可以放心套用
             apply_style(self.r, layout, key_nodes=True)
         # 共享样式最后覆盖外观：在完整仪表盘里改一处，这里跟着生效；
-        # 位置/显隐仍按各画幅布局各自保存，互不干扰
-        shared = HS.load_style()
-        if shared:
-            nodes = HS.key_nodes_for(kml_path, shared)
-            HS.apply_style(self.r, shared, overlay=True,
-                           key_nodes=nodes is not None)
+        # 位置/显隐仍按各画幅布局各自保存，互不干扰。
+        # 显式传了 style_source（命令行 --style）时以它为准，不覆盖。
+        if style_source is None:
+            shared = HS.load_style()
+            if shared:
+                nodes = HS.key_nodes_for(kml_path, shared)
+                HS.apply_style(self.r, shared, overlay=True,
+                               key_nodes=nodes is not None)
         self.r.show_map = False
         # 轨迹图层：只画路线，不画地图
         self.show_trajectory = True
