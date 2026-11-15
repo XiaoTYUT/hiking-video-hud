@@ -23,16 +23,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 import renderer as R
+import hud_style as HS
 
 CST = timezone(timedelta(hours=8))
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
 SETTINGS_PATH = Path(os.environ.get("APPDATA", "")) / "KmlPath" / "settings.json"
-
-# 工程文件字段 → Renderer 属性名的特殊映射（其余同名直接赋值）
-STYLE_ALIASES = {"line_width": "trajectory_width"}
-STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
-              "seg_traj_style", "segments", "use_segments", "render_scale",
-              "show_map", "map", "trajectory", "panel", "key_nodes"}
 
 # 画幅预设：9:16 只服务短视频叠加，完整轨迹视频仍走 16:9
 RATIOS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
@@ -209,29 +204,7 @@ def find_style_source(explicit: str = "") -> Path | None:
 
 def apply_style(r: R.Renderer, cfg: dict) -> None:
     """把工程文件里的仪表盘参数套到 Renderer 上（与 GUI 所见一致）。"""
-    for key, val in cfg.items():
-        if key in STYLE_SKIP:
-            continue
-        attr = STYLE_ALIASES.get(key, key)
-        if not hasattr(r, attr):
-            continue
-        if isinstance(val, list) and val and all(isinstance(x, int) for x in val):
-            val = tuple(val)
-        setattr(r, attr, val)
-
-    if "panel" in cfg:
-        r.panel_pos = tuple(cfg["panel"].get("pos", r.panel_pos))
-        r.panel_scale = cfg["panel"].get("scale", r.panel_scale)
-    if "trajectory" in cfg:
-        r.trajectory_offset = tuple(cfg["trajectory"].get("offset", r.trajectory_offset))
-        r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
-    r.key_nodes = [tuple(n) for n in cfg["key_nodes"]] \
-        if "key_nodes" in cfg else r.key_nodes
-
-    r.show_map = False          # 叠加层不画地图
-    r.segments = None
-    r.use_segments = False
-    r.hr_recompute()
+    HS.apply_style(r, cfg)
 
 
 class DashboardHud:

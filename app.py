@@ -41,6 +41,7 @@ from renderer import (Renderer, format_duration, format_pace,
                       gauge_footprint,
                       ring_footprint, RING_PROGRESS_DEFAULT)
 from gauge_paint import paint_gauge
+import hud_style as HS
 
 # ─────────────────────── 工程文件 & 全局设置 持久化 ───────────────────────
 # 全局 settings.json 存放在系统用户配置目录（Windows: %APPDATA%\KmlPath），
@@ -80,7 +81,8 @@ SETTINGS_PATH = _settings_path()
 
 # 公共外观设置（样式/颜色/位置参数）：新建工程时沿用上次的配置，
 # 与工程本身无关的字段（KML 路径、时长、帧率、关键节点、分段）不参与继承
-STYLE_DEFAULTS_PATH = SETTINGS_PATH.with_name("style_defaults.json")
+# 读取/写入统一走 hud_style，保证完整仪表盘与小仪表盘用的是同一份配置
+STYLE_DEFAULTS_PATH = HS.STYLE_DEFAULTS_PATH
 _STYLE_EXCLUDED_KEYS = {
     "version", "kml_path", "canvas", "duration", "fps",
     "key_nodes", "segments", "use_segments",
@@ -90,11 +92,7 @@ _STYLE_EXCLUDED_KEYS = {
 
 def load_style_defaults() -> dict:
     """读取上次保存的公共外观设置；不存在或损坏时返回空 dict。"""
-    try:
-        data = json.loads(STYLE_DEFAULTS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return HS.load_style()
 
 
 def _style_payload(project_data: dict) -> dict:
@@ -105,13 +103,7 @@ def _style_payload(project_data: dict) -> dict:
 
 def save_style_defaults(project_data: dict) -> None:
     """把当前工程数据里的公共外观设置存盘，供下次新建工程继承。"""
-    style = _style_payload(project_data)
-    try:
-        STYLE_DEFAULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        STYLE_DEFAULTS_PATH.write_text(
-            json.dumps(style, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass   # 写失败不影响主流程
+    HS.save_style(_style_payload(project_data))
 
 
 def _convert_legacy_global_to_project(old: dict) -> dict:

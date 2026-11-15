@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                              QTextEdit, QVBoxLayout, QWidget)
 
 import clip_hud as C
+import hud_style as HS
 import renderer as R
 
 
@@ -42,28 +43,10 @@ COMPONENTS = [
     ("heart", "心率卡", "show_heart_card"),
 ]
 
-# 与横屏工程一致的仪表盘外观配置项（面板字段单独处理）
-PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里程",
-                     "当前配速", "运动耗时", "总耗时"]
-
-STYLE_KEYS = [
-    "panel_bg_w", "panel_bg_alpha_pct",
-    "trajectory_width", "node_font_size", "unvisited_color", "visited_color",
-    "start_color", "end_color", "node_color",
-    "gauge_style", "gauge_label_size", "gauge_value_size",
-    "gauge_edge_top_color", "gauge_edge_bottom_color",
-    "gauge_fill_alpha_pct", "gauge_brightness_pct",
-    "progress_ring_style", "ring_progress_color",
-    "elev_title_scale", "elev_stat_scale", "elev_axis_scale",
-    "hr_card_style", "hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
-    "hr_tau_down", "hr_alt_k", "hr_card_bg_color", "hr_card_bg_alpha",
-    "hr_card_border_color", "hr_card_border_alpha", "hr_card_radius",
-    "hr_pulse_scale", "hr_pulse_width", "hr_pulse_alpha", "hr_heart_scale",
-    "hr_label_size", "hr_value_size", "hr_unit_size", "hr_label_color",
-]
-
-HR_MODEL_KEYS = {"hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
-                 "hr_tau_down", "hr_alt_k"}
+# 配置项定义来自 hud_style，完整仪表盘与小仪表盘共用同一套
+PANEL_FIELD_NAMES = HS.PANEL_FIELD_NAMES
+STYLE_KEYS = HS.STYLE_KEYS
+HR_MODEL_KEYS = HS.HR_MODEL_KEYS
 
 
 class HudCanvas(QWidget):
@@ -634,13 +617,8 @@ class HudEditor(QMainWindow):
             "hr_card_w": r.hr_card_w,
             "hr_card_h": r.hr_card_h,
         }
-        # 与横屏工程一致的完整外观参数
-        style = {}
-        for key in STYLE_KEYS:
-            val = getattr(r, key, None)
-            style[key] = list(val) if isinstance(val, tuple) else val
-        style["panel_fields"] = list(r.panel_fields)
-        self.layouts[self.ratio].update(style)
+        # 外观参数由 hud_style 统一采集，完整仪表盘用的也是这一份
+        self.layouts[self.ratio].update(HS.capture_style(r))
 
     # ── 样式（与横屏工程一致的配置项）──
     def _build_style_tab(self) -> QScrollArea:
@@ -669,74 +647,35 @@ class HudEditor(QMainWindow):
         self._refreshers.append(refresh_fields)
         bv.addWidget(gb)
 
-        gb = QGroupBox("数据面板外观")
-        g = QGridLayout(gb)
-        self._add_spin(g, 0, "背景宽度", "panel_bg_w", 100, 1400, 10, 0)
-        self._add_spin(g, 1, "背景不透明度", "panel_bg_alpha_pct", 0, 100, 1, 0)
-        bv.addWidget(gb)
+        # 其余分组全部由 hud_style.STYLE_GROUPS 生成，与完整仪表盘共用定义
+        for title, items in HS.STYLE_GROUPS:
+            gb = QGroupBox(title)
+            g = QGridLayout(gb)
+            for row, item in enumerate(items):
+                attr, label, kind = item[0], item[1], item[2]
+                if kind == "num":
+                    self._add_spin(g, row, label, attr, *item[3:])
+                elif kind == "color":
+                    self._add_color(g, row, label, attr)
+                elif kind == "combo":
+                    self._add_combo(g, row, label, attr, item[3])
+            bv.addWidget(gb)
 
-        gb = QGroupBox("轨迹")
-        g = QGridLayout(gb)
-        self._add_spin(g, 0, "线宽", "trajectory_width", 2, 80, 1, 0)
-        self._add_spin(g, 1, "节点字号", "node_font_size", 8, 140, 1, 0)
-        self._add_color(g, 2, "未走", "unvisited_color")
-        self._add_color(g, 3, "已走", "visited_color")
-        self._add_color(g, 4, "起点", "start_color")
-        self._add_color(g, 5, "终点", "end_color")
-        self._add_color(g, 6, "节点", "node_color")
-        bv.addWidget(gb)
-
-        gb = QGroupBox("坡度仪")
-        g = QGridLayout(gb)
-        self._add_combo(g, 0, "样式", "gauge_style", ["arc", "card", "profile"])
-        self._add_spin(g, 1, "标签字号", "gauge_label_size", 6, 90, 1)
-        self._add_spin(g, 2, "数值字号", "gauge_value_size", 6, 120, 1)
-        self._add_color(g, 3, "上坡色", "gauge_edge_top_color")
-        self._add_color(g, 4, "下坡色", "gauge_edge_bottom_color")
-        self._add_spin(g, 5, "填充不透明度", "gauge_fill_alpha_pct", 0, 100, 1, 0)
-        self._add_spin(g, 6, "亮度", "gauge_brightness_pct", 0, 100, 1, 0)
-        bv.addWidget(gb)
-
-        gb = QGroupBox("进度环")
-        g = QGridLayout(gb)
-        self._add_combo(g, 0, "样式", "progress_ring_style", ["circle", "capsule"])
-        self._add_color(g, 1, "进度色", "ring_progress_color")
-        bv.addWidget(gb)
-
-        gb = QGroupBox("海拔剖面文字")
-        g = QGridLayout(gb)
-        self._add_spin(g, 0, "标题倍率", "elev_title_scale", 0.5, 3, 0.05, 2)
-        self._add_spin(g, 1, "统计倍率", "elev_stat_scale", 0.5, 3, 0.05, 2)
-        self._add_spin(g, 2, "刻度倍率", "elev_axis_scale", 0.5, 3, 0.05, 2)
-        bv.addWidget(gb)
-
-        gb = QGroupBox("心率卡")
-        g = QGridLayout(gb)
-        self._add_combo(g, 0, "样式", "hr_card_style", ["pulse", "ecg"])
-        self._add_spin(g, 1, "年龄", "hr_age", 10, 90, 1, 0)
-        self._add_spin(g, 2, "静息心率", "hr_rest", 35, 110, 1, 0)
-        self._add_spin(g, 3, "最大摄氧量", "hr_vo2max", 20, 80, 1, 0)
-        self._add_spin(g, 4, "心率上升常数", "hr_tau_up", 1, 300, 1, 0)
-        self._add_spin(g, 5, "心率下降常数", "hr_tau_down", 1, 300, 1, 0)
-        self._add_spin(g, 6, "海拔修正", "hr_alt_k", -2, 10, 0.1, 2)
-        self._add_color(g, 7, "卡片底色", "hr_card_bg_color")
-        self._add_spin(g, 8, "底色不透明度", "hr_card_bg_alpha", 0, 100, 1, 0)
-        self._add_color(g, 9, "边框色", "hr_card_border_color")
-        self._add_spin(g, 10, "边框不透明度", "hr_card_border_alpha", 0, 100, 1, 0)
-        self._add_spin(g, 11, "圆角", "hr_card_radius", 0, 80, 1, 0)
-        self._add_spin(g, 12, "脉冲尺寸", "hr_pulse_scale", 20, 300, 5, 0)
-        self._add_spin(g, 13, "脉冲线宽", "hr_pulse_width", 0.5, 12, 0.1, 1)
-        self._add_spin(g, 14, "脉冲透明度", "hr_pulse_alpha", 0, 100, 1, 0)
-        self._add_spin(g, 15, "心形尺寸", "hr_heart_scale", 20, 300, 5, 0)
-        self._add_spin(g, 16, "标签字号", "hr_label_size", 4, 40, 0.5, 1)
-        self._add_spin(g, 17, "数值字号", "hr_value_size", 6, 100, 1, 1)
-        self._add_spin(g, 18, "单位字号", "hr_unit_size", 3, 40, 0.5, 1)
-        self._add_color(g, 19, "标签颜色", "hr_label_color")
-        bv.addWidget(gb)
+        btn_sync = QPushButton("保存为全局样式（完整仪表盘同步生效）")
+        btn_sync.clicked.connect(self._save_global_style)
+        bv.addWidget(btn_sync)
 
         bv.addStretch(1)
         scroll.setWidget(box)
         return scroll
+
+    def _save_global_style(self) -> None:
+        """把当前外观参数写进共享样式文件，完整仪表盘下次启动即生效。"""
+        if not self.hud:
+            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
+            return
+        HS.merge_style(HS.capture_style(self.hud.r))
+        self.log.append(f"已同步全局样式：{HS.STYLE_DEFAULTS_PATH}")
 
     def _add_spin(self, grid: QGridLayout, row: int, label: str, attr: str,
                   lo: float, hi: float, step: float, decimals: float = 1) -> None:
