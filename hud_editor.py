@@ -48,6 +48,10 @@ PANEL_FIELD_NAMES = HS.PANEL_FIELD_NAMES
 STYLE_KEYS = HS.STYLE_KEYS
 HR_MODEL_KEYS = HS.HR_MODEL_KEYS
 
+# 短视频仪表盘工程文件：记录素材目录、片段勾选与各画幅的仪表盘设计
+PROJECT_SUFFIX = ".hudproj"
+LAST_PROJECT_PATH = HS.STYLE_DEFAULTS_PATH.with_name("hud_editor_last.json")
+
 
 class HudCanvas(QWidget):
     """预览画布：原片中间帧 + 仪表盘，可拖拽移动、滚轮缩放。"""
@@ -75,6 +79,14 @@ class HudCanvas(QWidget):
         self.hud = hud
         self.renderer = hud.r
         self.ratio = ratio
+        self.update()
+
+    def reset(self) -> None:
+        self.base = QImage()
+        self.hud_img = QImage()
+        self.hud = None
+        self.renderer = None
+        self.current = ""
         self.update()
 
     def _view_scale(self) -> float:
@@ -290,11 +302,13 @@ class HudEditor(QMainWindow):
         self.field_checks: dict = {}
         # 每种画幅各自记住编辑结果
         self.layouts: dict[str, dict] = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
+        self.project_path: Path | None = None
 
         self._build_ui()
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._render_preview)
+        QTimer.singleShot(0, self._restore_last_project)
 
     # ───────── UI ─────────
     def _build_ui(self) -> None:
@@ -306,6 +320,14 @@ class HudEditor(QMainWindow):
         left = QWidget()
         left.setFixedWidth(250)
         lv = QVBoxLayout(left)
+        proj_row = QHBoxLayout()
+        for text, slot in (("新建", self._new_project),
+                           ("打开", self._open_project),
+                           ("保存", self._save_project)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            proj_row.addWidget(b)
+        lv.addLayout(proj_row)
         self.btn_folder = QPushButton("选择素材目录…")
         self.btn_folder.clicked.connect(self._pick_folder)
         self.lbl_kml = QLabel("未选择")
@@ -444,11 +466,188 @@ class HudEditor(QMainWindow):
         lay.addWidget(self.canvas, 1)
         lay.addWidget(right)
 
+    # ───────── 工程 ─────────
+    def _project_data(self) -> dict:
+        """当前工程快照：素材、勾选、画幅设置、各画幅的仪表盘设计。"""
+        self._capture_layout()
+        checked = [self.clips[i].path.name
+                   for i in range(self.list_clips.count())
+                   if self.list_clips.item(i).checkState() == Qt.Checked]
+        row = self.list_clips.currentRow()
+        current = self.clips[row].path.name if 0 <= row < len(self.clips) else ""
+        return {
+            "version": 1,
+            "folder": str(self.folder) if self.folder else "",
+            "ratio": self.ratio,
+            "fit": self.fit,
+            "crop_x": self.crop_x,
+            "rotate": self.rotate,
+            "checked": checked,
+            "current": current,
+            "layouts": self.layouts,
+        }
+
+    def _apply_project(self, data: dict) -> None:
+        """还原工程：先恢复设计参数，再载入素材，避免预览用旧布局。"""
+        folder = Path(data.get("folder", ""))
+        if not folder.is_dir():
+            QMessageBox.warning(self, "素材目录不存在",
+                                f"工程记录的目录已失效：\n{folder}")
+            return
+
+        layouts = data.get("layouts") or {}
+        self.layouts = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
+        for key, val in layouts.items():
+            if key in self.layouts:
+                self.layouts[key] = val
+
+        ratio = data.get("ratio", "9:16")
+        self.ratio = ratio if ratio in self.layouts else "9:16"
+        self.fit = data.get("fit", "crop")
+        self.crop_x = float(data.get("crop_x", 0.5))
+        self.rotate = int(data.get("rotate", 90))
+
+        # 同步控件状态（阻塞信号，避免重复触发重建）
+        for wdg, val in ((self.cmb_ratio, self.ratio),
+                         (self.cmb_fit, "完整画面(模糊底)" if self.fit == "blur" else "铺满裁切"),
+                         (self.cmb_rotate, f"{self.rotate}°")):
+            wdg.blockSignals(True)
+            wdg.setCurrentText(val)
+            wdg.blockSignals(False)
+        self.sld_crop.blockSignals(True)
+        self.sld_crop.setValue(int(self.crop_x * 100))
+        self.sld_crop.blockSignals(False)
+        self.sld_crop.setEnabled(self.fit == "crop")
+
+        if data.get("folder"):
+            self.load_folder(folder)
+
+        checked = set(data.get("checked") or [])
+        for i in range(self.list_clips.count()):
+            item = self.list_clips.item(i)
+            item.setCheckState(
+                Qt.Checked if self.clips[i].path.name in checked else Qt.Unchecked)
+
+        wanted = data.get("current", "")
+        row = next((i for i, c in enumerate(self.clips)
+                    if c.path.name == wanted), 0)
+        if self.clips:
+            self.list_clips.setCurrentRow(row)
+        self.log.append(f"已打开工程：{self.project_path or ''}")
+
+    def _new_project(self) -> None:
+        self.folder = None
+        self.kml = None
+        self.clips = []
+        self.hud = None
+        self.base_frame = None
+        self.list_clips.clear()
+        self.canvas.reset()
+        self.layouts = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
+        self.ratio, self.fit, self.crop_x, self.rotate = "9:16", "crop", 0.5, 90
+        for wdg, val in ((self.cmb_ratio, "9:16"), (self.cmb_fit, "铺满裁切"),
+                         (self.cmb_rotate, "90°")):
+            wdg.blockSignals(True)
+            wdg.setCurrentText(val)
+            wdg.blockSignals(False)
+        self.sld_crop.blockSignals(True)
+        self.sld_crop.setValue(50)
+        self.sld_crop.blockSignals(False)
+        self.lbl_kml.setText("未选择")
+        self.project_path = None
+        self._update_title()
+        self.log.append("已新建工程")
+
+    def _open_project(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开仪表盘工程", str(self.folder or Path.home()),
+            f"仪表盘工程 (*{PROJECT_SUFFIX});;JSON (*.json)")
+        if not path:
+            return
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            QMessageBox.warning(self, "打开失败", f"工程文件读取失败：\n{exc}")
+            return
+        self.project_path = Path(path)
+        self._apply_project(data)
+        self._remember(Path(path))
+        self._update_title()
+
+    def _save_project(self) -> None:
+        if not self.folder:
+            QMessageBox.information(self, "提示", "请先选择素材目录")
+            return
+        path = self.project_path
+        if path is None:
+            default = str(Path(self.folder).with_suffix(PROJECT_SUFFIX))
+            path, _ = QFileDialog.getSaveFileName(
+                self, "保存仪表盘工程", default,
+                f"仪表盘工程 (*{PROJECT_SUFFIX})")
+            if not path:
+                return
+            path = Path(path)
+        if path.suffix.lower() != PROJECT_SUFFIX:
+            path = path.with_suffix(PROJECT_SUFFIX)
+        path.write_text(json.dumps(self._project_data(), ensure_ascii=False,
+                                   indent=2), encoding="utf-8")
+        self.project_path = path
+        self._remember(path)
+        self._update_title()
+        self.log.append(f"已保存工程：{path}")
+
+    def _restore_last_project(self) -> None:
+        try:
+            path = Path(json.loads(LAST_PROJECT_PATH.read_text(
+                encoding="utf-8")).get("last_project", ""))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        self.project_path = path
+        self._apply_project(data)
+        self._update_title()
+
+    def _remember(self, path: Path) -> None:
+        try:
+            LAST_PROJECT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LAST_PROJECT_PATH.write_text(
+                json.dumps({"last_project": str(path)}, ensure_ascii=False),
+                encoding="utf-8")
+        except OSError:
+            pass
+
+    def _update_title(self) -> None:
+        name = (self.project_path.stem if self.project_path
+                else (self.folder.name if self.folder else "未命名"))
+        self.setWindowTitle(f"短视频仪表盘编辑器 — {name}")
+
+    def closeEvent(self, ev) -> None:
+        # 有工程就自动保存，下次打开直接回到这里的视频和设计
+        if self.folder:
+            if self.project_path is None:
+                self.project_path = LAST_PROJECT_PATH.with_name(
+                    f"{self.folder.name}{PROJECT_SUFFIX}")
+            try:
+                self.project_path.write_text(
+                    json.dumps(self._project_data(), ensure_ascii=False,
+                               indent=2), encoding="utf-8")
+                self._remember(self.project_path)
+            except OSError:
+                pass
+        super().closeEvent(ev)
+
     # ───────── 素材 ─────────
     def _pick_folder(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "选择素材目录")
         if d:
+            self.project_path = None    # 换素材目录视为新工程，避免覆盖旧工程
             self.load_folder(Path(d))
+            self._update_title()
 
     def load_folder(self, folder: Path) -> None:
         self.folder = folder
