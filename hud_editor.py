@@ -15,13 +15,14 @@ from pathlib import Path
 from PIL import Image
 from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
-from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
-                             QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
-                             QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-                             QListWidget, QListWidgetItem, QMainWindow,
-                             QMessageBox, QPushButton, QScrollArea, QSlider,
-                             QTabWidget, QTextEdit, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
+                             QFileDialog, QGridLayout, QHBoxLayout,
+                             QInputDialog, QLabel, QListWidget,
+                             QListWidgetItem, QMainWindow, QMessageBox,
+                             QPushButton, QSlider, QTextEdit, QVBoxLayout,
+                             QWidget)
 
+from appearance_dialog import AppearanceDialog
 import clip_hud as C
 import hud_style as HS
 import renderer as R
@@ -303,8 +304,6 @@ class HudEditor(QMainWindow):
         self.fit = "crop"
         self.crop_x = 0.5
         self.rotate = 90
-        self._refreshers: list = []
-        self.field_checks: dict = {}
         # 每种画幅各自记住编辑结果
         self.layouts: dict[str, dict] = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
         self.project_path: Path | None = None
@@ -429,11 +428,12 @@ class HudEditor(QMainWindow):
             self.spin_shift[key] = sp
             cal_grid.addWidget(sp, 1, col)
         rv.addLayout(cal_grid)
+        rv.addStretch(1)   # 参数区靠上，按钮与日志贴底
 
-        title = QLabel("外观与仪表配置")
-        title.setStyleSheet("font-weight:600;padding:2px 4px")
-        rv.addWidget(title)
-        rv.addWidget(self._build_style_tab(), 1)
+        # 外观与仪表配置：与完整仪表盘共用同一个窗口、同一份代码
+        self.btn_appearance = QPushButton("外观与仪表配置…")
+        self.btn_appearance.clicked.connect(self._open_appearance)
+        rv.addWidget(self.btn_appearance)
 
         for btn, slot in (("刷新预览", self._render_preview),
                           ("保存预设…", self._save_preset),
@@ -531,7 +531,8 @@ class HudEditor(QMainWindow):
         self.base_frame = None
         self.list_clips.clear()
         self.canvas.reset()
-        self.list_nodes.clear()
+        if getattr(self, "appearance_dlg", None) is not None:
+            self.appearance_dlg.refresh_from_renderer()
         self.layouts = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
         self.ratio, self.fit, self.crop_x, self.rotate = "9:16", "crop", 0.5, 90
         for wdg, val in ((self.cmb_ratio, "9:16"), (self.cmb_fit, "铺满裁切"),
@@ -680,8 +681,8 @@ class HudEditor(QMainWindow):
                                   self.layouts[self.ratio])
         self.canvas.renderer = self.hud.r
         self.canvas.ratio = self.ratio
-        self._refresh_style()
-        self._refresh_nodes()
+        if getattr(self, "appearance_dlg", None) is not None:
+            self.appearance_dlg.refresh_from_renderer()
 
     def _extract_base(self, clip: C.ClipInfo) -> None:
         width, height = C.RATIOS[self.ratio]
@@ -742,18 +743,61 @@ class HudEditor(QMainWindow):
             "hr_card_pos": list(r.hr_card_pos),
             "hr_card_w": r.hr_card_w,
             "hr_card_h": r.hr_card_h,
+            # 地图导航（9:16 暂不绘制，但设置随工程保存，以后可开）
+            "show_map": r.show_map,
+            "map_show_trajectory": r.map_show_trajectory,
+            "map_traj_ahead_m": r.map_traj_ahead_m,
+            "map_zoom": r.map_zoom,
+            "map_scale": r.map_scale,
+            "map_shape": r.map_shape,
+            "map_style": r.map_style,
+            "map_traj_style": r.map_traj_style,
+            "map_heading_up": r.map_heading_up,
+            "map_text_delta": r.map_text_delta,
+            "map_arrow_size": r.map_arrow_size,
         }
         # 外观参数由 hud_style 统一采集，完整仪表盘用的也是这一份
         self.layouts[self.ratio].update(HS.capture_style(r))
 
-    # ── 关键节点（与完整仪表盘共用配置）──
-    def _refresh_nodes(self) -> None:
-        self.list_nodes.clear()
-        if not self.hud:
+    # ── 外观与仪表配置（与完整仪表盘共用同一个窗口、同一份代码）──
+    def get_renderer(self):
+        """共享外观窗口读写的渲染器。"""
+        return self.hud.r if self.hud else None
+
+    def get_kml_name(self) -> str:
+        return self.kml.name if self.kml else ""
+
+    def on_appearance_change(self, attr: str) -> None:
+        """共享窗口改动后：重画预览并把外观同步进共享样式。"""
+        self._schedule()
+
+    def add_key_node(self) -> bool:
+        """共享窗口的「添加当前点」：在当前片段中间帧位置加关键节点。"""
+        point = self._clip_track_point()
+        if point is None:
+            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
+            return False
+        name, ok = QInputDialog.getText(
+            self, "添加关键节点", "节点名称：",
+            text=f"节点 {len(self.hud.r.key_nodes) + 1}")
+        if not ok or not name.strip():
+            return False
+        self.hud.r.key_nodes = list(self.hud.r.key_nodes) + [
+            (name.strip(), point[0], point[1])]
+        self._schedule()
+        return True
+
+    def _open_appearance(self) -> None:
+        if self.hud is None:
+            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
             return
-        for name, lon, lat in self.hud.r.key_nodes:
-            item = QListWidgetItem(f"{name}    {lon:.5f}, {lat:.5f}")
-            self.list_nodes.addItem(item)
+        if getattr(self, "appearance_dlg", None) is None:
+            self.appearance_dlg = AppearanceDialog(self, self)
+        else:
+            self.appearance_dlg.refresh_from_renderer()
+        self.appearance_dlg.show()
+        self.appearance_dlg.raise_()
+        self.appearance_dlg.activateWindow()
 
     def _clip_track_point(self) -> tuple[float, float] | None:
         """当前片段中间帧对应的轨迹坐标（用于添加关键节点）。"""
@@ -770,49 +814,6 @@ class HudEditor(QMainWindow):
         lon, lat = self.hud.r.points[idx][0], self.hud.r.points[idx][1]
         return float(lon), float(lat)
 
-    def _add_node(self) -> None:
-        point = self._clip_track_point()
-        if point is None:
-            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
-            return
-        name, ok = QInputDialog.getText(
-            self, "添加关键节点", "节点名称：",
-            text=f"节点 {len(self.hud.r.key_nodes) + 1}")
-        if not ok or not name.strip():
-            return
-        self.hud.r.key_nodes = list(self.hud.r.key_nodes) + [
-            (name.strip(), point[0], point[1])]
-        self._refresh_nodes()
-        self._schedule()
-
-    def _rename_node(self) -> None:
-        if not self.hud:
-            return
-        row = self.list_nodes.currentRow()
-        if not (0 <= row < len(self.hud.r.key_nodes)):
-            return
-        name, lon, lat = self.hud.r.key_nodes[row]
-        new, ok = QInputDialog.getText(self, "重命名关键节点", "节点名称：",
-                                       text=name)
-        if not ok or not new.strip():
-            return
-        nodes = list(self.hud.r.key_nodes)
-        nodes[row] = (new.strip(), lon, lat)
-        self.hud.r.key_nodes = nodes
-        self._refresh_nodes()
-        self._schedule()
-
-    def _delete_node(self) -> None:
-        if not self.hud:
-            return
-        row = self.list_nodes.currentRow()
-        if not (0 <= row < len(self.hud.r.key_nodes)):
-            return
-        nodes = list(self.hud.r.key_nodes)
-        nodes.pop(row)
-        self.hud.r.key_nodes = nodes
-        self._refresh_nodes()
-        self._schedule()
 
     def _sync_shared_style(self) -> None:
         """把外观 + 关键节点写进共享样式，完整仪表盘随后读取即同步。"""
@@ -821,229 +822,6 @@ class HudEditor(QMainWindow):
         cfg = HS.capture_style(self.hud.r)
         cfg["key_nodes_kml"] = self.kml.name
         HS.merge_style(cfg)
-
-    # ── 样式（与横屏工程一致的配置项）──
-    def _build_style_tab(self) -> QWidget:
-        """外观与仪表配置：与完整仪表盘的“外观与标注设置”同结构。
-
-        页签与分组名称、配置项完全一致（数据面板：面板与背景 / 坡度仪 /
-        海拔图 & 进度环；轨迹与标注：轨迹 / 关键节点），控件全部由
-        hud_style.STYLE_GROUPS 生成，两条仪表盘共用这一份定义。
-        地图导航只属于完整视频，短视频叠加层不画地图，故不设该页。
-        """
-        def scroll_page():
-            sc = QScrollArea()
-            sc.setWidgetResizable(True)
-            sc.setFrameShape(QFrame.NoFrame)
-            inner = QWidget()
-            lay = QVBoxLayout(inner)
-            lay.setContentsMargins(8, 8, 8, 8)
-            lay.setSpacing(10)
-            lay.setAlignment(Qt.AlignTop)
-            sc.setWidget(inner)
-            return sc, lay
-
-        def add_group(lay: QVBoxLayout, title: str) -> None:
-            items = next(v for t, v in HS.STYLE_GROUPS if t == title)
-            gb = QGroupBox(title)
-            g = QGridLayout(gb)
-            for row, item in enumerate(items):
-                attr, label, kind = item[0], item[1], item[2]
-                if kind == "num":
-                    self._add_spin(g, row, label, attr, *item[3:])
-                elif kind == "color":
-                    self._add_color(g, row, label, attr)
-                elif kind == "combo":
-                    self._add_combo(g, row, label, attr, item[3])
-                elif kind == "bool":
-                    self._add_bool(g, row, label, attr)
-            lay.addWidget(gb)
-
-        root = QTabWidget()
-
-        # 数据面板：与完整仪表盘相同的三个子页
-        panel_tabs = QTabWidget()
-        p1, l1 = scroll_page()
-        p2, l2 = scroll_page()
-        p3, l3 = scroll_page()
-        panel_tabs.addTab(p1, "面板与背景")
-        panel_tabs.addTab(p2, "坡度仪")
-        panel_tabs.addTab(p3, "海拔图 & 进度环")
-        root.addTab(panel_tabs, "数据面板")
-
-        # 面板与背景：数据项显示 + 背景
-        gb = QGroupBox("数据项显示")
-        g = QGridLayout(gb)
-        for i, name in enumerate(PANEL_FIELD_NAMES):
-            chk = QCheckBox(name)
-            chk.toggled.connect(self._on_fields_changed)
-            g.addWidget(chk, i // 2, i % 2)
-            self.field_checks[name] = chk
-        l1.addWidget(gb)
-
-        def refresh_fields() -> None:
-            if not self.hud:
-                return
-            cur = set(self.hud.r.panel_fields)
-            for n, chk in self.field_checks.items():
-                chk.blockSignals(True)
-                chk.setChecked(n in cur)
-                chk.blockSignals(False)
-
-        self._refreshers.append(refresh_fields)
-        add_group(l1, "面板背景")
-
-        # 坡度仪
-        add_group(l2, "动态坡度仪")
-
-        # 海拔图 & 进度环（心率卡与完整仪表盘一样放在这一页）
-        add_group(l3, "海拔一览图")
-        add_group(l3, "进度环")
-        add_group(l3, "心率卡")
-        add_group(l3, "心率卡外观")
-
-        # 轨迹与标注：轨迹 + 关键节点
-        p4, l4 = scroll_page()
-        root.addTab(p4, "轨迹与标注")
-        add_group(l4, "轨迹")
-
-        gb = QGroupBox("关键节点")
-        nv = QVBoxLayout(gb)
-        self.list_nodes = QListWidget()
-        self.list_nodes.setFixedHeight(92)
-        self.list_nodes.itemDoubleClicked.connect(lambda *_: self._rename_node())
-        nv.addWidget(self.list_nodes)
-        nrow = QHBoxLayout()
-        for text, slot in (("添加当前点", self._add_node),
-                           ("重命名", self._rename_node),
-                           ("删除", self._delete_node)):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            nrow.addWidget(b)
-        nv.addLayout(nrow)
-        hint = QLabel("在当前片段中间帧位置添加标注点，与完整仪表盘共用同一份节点配置")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b96a6;font-size:11px")
-        nv.addWidget(hint)
-        l4.addWidget(gb)
-
-        btn_sync = QPushButton("保存为全局样式（完整仪表盘同步生效）")
-        btn_sync.clicked.connect(self._save_global_style)
-        l4.addWidget(btn_sync)
-
-        l4.addStretch(1)
-        return root
-
-    def _save_global_style(self) -> None:
-        """把当前外观参数与关键节点写进共享样式，完整仪表盘同步生效。"""
-        if not self.hud:
-            QMessageBox.information(self, "提示", "请先选择素材目录和片段")
-            return
-        self._sync_shared_style()
-        self.log.append(f"已同步全局样式：{HS.STYLE_DEFAULTS_PATH}")
-
-    def _add_spin(self, grid: QGridLayout, row: int, label: str, attr: str,
-                  lo: float, hi: float, step: float, decimals: float = 1) -> None:
-        grid.addWidget(QLabel(label), row, 0)
-        sp = QDoubleSpinBox()
-        sp.setRange(lo, hi)
-        sp.setSingleStep(step)
-        sp.setDecimals(int(decimals))
-        sp.setFixedWidth(96)
-        sp.valueChanged.connect(lambda v, a=attr: self._style_set(a, v))
-        grid.addWidget(sp, row, 1)
-
-        def refresh() -> None:
-            if not self.hud:
-                return
-            sp.blockSignals(True)
-            sp.setValue(float(getattr(self.hud.r, attr)))
-            sp.blockSignals(False)
-
-        self._refreshers.append(refresh)
-
-    def _add_bool(self, grid: QGridLayout, row: int, label: str,
-                  attr: str) -> None:
-        """开关型配置（各组件的“显示”）：与完整仪表盘共用同一个属性。"""
-        chk = QCheckBox(label)
-        grid.addWidget(chk, row, 0, 1, 2)
-        chk.toggled.connect(lambda on, a=attr: self._style_set(a, bool(on)))
-
-        def refresh() -> None:
-            if not self.hud:
-                return
-            chk.blockSignals(True)
-            chk.setChecked(bool(getattr(self.hud.r, attr)))
-            chk.blockSignals(False)
-
-        self._refreshers.append(refresh)
-
-    def _add_color(self, grid: QGridLayout, row: int, label: str,
-                   attr: str) -> None:
-        grid.addWidget(QLabel(label), row, 0)
-        btn = QPushButton()
-        btn.setFixedWidth(96)
-        btn.clicked.connect(lambda _=False, a=attr: self._pick_color(a))
-        grid.addWidget(btn, row, 1)
-
-        def refresh() -> None:
-            if not self.hud:
-                return
-            c = tuple(getattr(self.hud.r, attr))
-            btn.setText("#%02x%02x%02x" % c)
-            btn.setStyleSheet(f"background:rgb({c[0]},{c[1]},{c[2]});"
-                              f"color:#fff;border:1px solid #555")
-
-        self._refreshers.append(refresh)
-
-    def _add_combo(self, grid: QGridLayout, row: int, label: str,
-                   attr: str, items: list) -> None:
-        grid.addWidget(QLabel(label), row, 0)
-        cmb = QComboBox()
-        cmb.addItems(items)
-        cmb.setFixedWidth(96)
-        cmb.currentTextChanged.connect(lambda v, a=attr: self._style_set(a, v))
-        grid.addWidget(cmb, row, 1)
-
-        def refresh() -> None:
-            if not self.hud:
-                return
-            cmb.blockSignals(True)
-            cmb.setCurrentText(str(getattr(self.hud.r, attr)))
-            cmb.blockSignals(False)
-
-        self._refreshers.append(refresh)
-
-    def _refresh_style(self) -> None:
-        if not self.hud:
-            return
-        for fn in self._refreshers:
-            fn()
-
-    def _style_set(self, attr: str, val) -> None:
-        if not self.hud:
-            return
-        setattr(self.hud.r, attr, val)
-        if attr in HR_MODEL_KEYS:
-            self.hud.r.hr_recompute()
-        self._schedule()
-
-    def _on_fields_changed(self) -> None:
-        if not self.hud:
-            return
-        self.hud.r.panel_fields = [n for n in PANEL_FIELD_NAMES
-                                   if self.field_checks[n].isChecked()]
-        self._schedule()
-
-    def _pick_color(self, attr: str) -> None:
-        if not self.hud:
-            return
-        col = QColorDialog.getColor(QColor(*getattr(self.hud.r, attr)), self,
-                                    "选择颜色")
-        if col.isValid():
-            setattr(self.hud.r, attr, (col.red(), col.green(), col.blue()))
-            self._refresh_style()
-            self._schedule()
 
     def _switch_ratio(self, ratio: str) -> None:
         self._capture_layout()
