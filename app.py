@@ -42,6 +42,7 @@ from renderer import (Renderer, format_duration, format_pace,
                       ring_footprint, RING_PROGRESS_DEFAULT)
 from gauge_paint import paint_gauge
 import hud_style as HS
+from appearance_dialog import AppearanceDialog
 
 # ─────────────────────── 工程文件 & 全局设置 持久化 ───────────────────────
 # 全局 settings.json 存放在系统用户配置目录（Windows: %APPDATA%\KmlPath），
@@ -2964,62 +2965,12 @@ class MainWindow(QMainWindow):
     # ── 右侧 Dock ──
 
     def _build_appearance_dialog(self):
-        """外观与标注设置（非模态）：数据面板 / 地图导航 / 轨迹与标注 三页。
-
-        非模态才能边调边看主画布实时预览；各页排版容器存到
-        self._page_*，由 _build_dock 在创建分组时按页挂载。
-        每个页签内容都套 QScrollArea：窗口再矮也不会把底部设置项裁掉。
-        数据面板设置项较多，再按「面板与背景 / 坡度仪 / 海拔图 & 进度环」
-        拆成三个子页签，避免一页堆 30+ 行控件。
-        """
-        dlg = QDialog(self)
-        dlg.setWindowTitle("外观与标注设置")
-        dlg.setModal(False)
-        dlg.setMinimumSize(520, 540)
-
-        def _scroll_page():
-            """一页 = 滚动区 + 靠上排版的内容容器。"""
-            sc = QScrollArea()
-            sc.setWidgetResizable(True)
-            sc.setFrameShape(QFrame.NoFrame)
-            inner = QWidget()
-            lay = QVBoxLayout(inner)
-            lay.setContentsMargins(8, 8, 8, 8)
-            lay.setSpacing(10)
-            lay.setAlignment(Qt.AlignTop)   # 控件始终靠上，不随高度拉伸
-            sc.setWidget(inner)
-            return sc, lay
-
-        tabs = QTabWidget()
-
-        # 数据面板：二级页签分块
-        panel_tabs = QTabWidget()
-        p1a, l1a = _scroll_page()
-        p1b, l1b = _scroll_page()
-        p1c, l1c = _scroll_page()
-        panel_tabs.addTab(p1a, "面板与背景")
-        panel_tabs.addTab(p1b, "坡度仪")
-        panel_tabs.addTab(p1c, "海拔图 & 进度环")
-        tabs.addTab(panel_tabs, "数据面板")
-
-        p2, l2 = _scroll_page()
-        tabs.addTab(p2, "地图导航")
-        p3, l3 = _scroll_page()
-        tabs.addTab(p3, "轨迹与标注")
-
-        v = QVBoxLayout(dlg)
-        v.addWidget(tabs)
-        bb = QDialogButtonBox(QDialogButtonBox.Close)
-        bb.rejected.connect(dlg.hide)
-        v.addWidget(bb)
-
-        self._page_panel, self._page_panel_gauge, self._page_panel_extra = \
-            l1a, l1b, l1c
-        self._page_map, self._page_track = l2, l3
-        self.appearance_dlg = dlg
+        """外观与仪表配置：与短视频仪表盘共用同一个窗口、同一份代码。"""
+        self.appearance_dlg = AppearanceDialog(self, self)
 
     def _open_appearance_dialog(self):
         """打开（或前置）外观设置窗口。"""
+        self.appearance_dlg.refresh_from_renderer()
         self.appearance_dlg.show()
         self.appearance_dlg.raise_()
         self.appearance_dlg.activateWindow()
@@ -3043,637 +2994,25 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(10)
 
-        # 外观设置窗口先建好各页的排版容器，下面的分组按页分别挂载
-        self._build_appearance_dialog()
-
         # 输出规格（spin 初值从上次会话恢复，首次运行为默认值）
         sg = QGroupBox("输出规格")
         sf = QFormLayout(sg)
-        self.spin_width = QSpinBox(); self.spin_width.setRange(480, 4096); self.spin_width.setValue(self._cw)
-        self.spin_height = QSpinBox(); self.spin_height.setRange(270, 2304); self.spin_height.setValue(self._ch)
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(480, 4096)
+        self.spin_width.setValue(self._cw)
+        self.spin_height = QSpinBox()
+        self.spin_height.setRange(270, 2304)
+        self.spin_height.setValue(self._ch)
         self.spin_width.valueChanged.connect(lambda v: self._on_size_changed())
         self.spin_height.valueChanged.connect(lambda v: self._on_size_changed())
         sf.addRow("宽度", self.spin_width)
         sf.addRow("高度", self.spin_height)
         layout.addWidget(sg)
 
-        # 数据项显示（勾选 = 面板中显示该行数据）
-        fg = QGroupBox("数据项显示")
-        fgrid = QGridLayout(fg)
-        self.PANEL_FIELDS = ("当前海拔", "当前坡度", "累计爬升", "已行里程",
-                             "当前配速", "运动耗时", "总耗时")
-        saved_fields = (set(self.settings.get("panel_fields"))
-                        if "panel_fields" in self.settings else None)
-        self.panel_checks = {}
-        for i, name in enumerate(self.PANEL_FIELDS):
-            chk = QCheckBox(name)
-            # settings 里存过 → 按存档恢复；否则默认全开
-            chk.setChecked(saved_fields is None or name in saved_fields)
-            chk.toggled.connect(lambda *_: self._on_panel_fields_changed())
-            self.panel_checks[name] = chk
-            fgrid.addWidget(chk, i // 2, i % 2)
-        self._page_panel.addWidget(fg)
-
-        # 面板背景（半透明圆角条：宽度 / 外扩边距 / 不透明度 / 颜色）
-        bg = QGroupBox("面板背景")
-        bf = QFormLayout(bg)
-        self.spin_panel_scale = QSpinBox()
-        self.spin_panel_scale.setRange(50, 600)
-        self.spin_panel_scale.setSingleStep(5)
-        self.spin_panel_scale.setValue(100)
-        self.spin_panel_scale.setSuffix(" %")
-        self.spin_panel_scale.setToolTip(
-            "数据面板整体缩放（基准 100%）；也可在画布上对面板滚轮缩放")
-        self.spin_panel_scale.valueChanged.connect(self._on_panel_scale_changed)
-        bf.addRow("面板缩放", self.spin_panel_scale)
-        self.spin_panel_bg_w = QSpinBox()
-        self.spin_panel_bg_w.setRange(60, 1200)
-        self.spin_panel_bg_w.setValue(320)
-        self.spin_panel_bg_w.setSuffix(" px")
-        self.spin_panel_bg_w.setToolTip(
-            "背景条宽度（基准 px，随面板缩放等比变化）\n"
-            "与字号无关，可单独收窄/拉宽：调小 = 右边缘往里收")
-        self.spin_panel_bg_w.valueChanged.connect(
-            lambda *_: self._on_panel_bg_changed())
-        bf.addRow("背景宽度", self.spin_panel_bg_w)
-        self.spin_panel_bg_pad = QSpinBox()
-        self.spin_panel_bg_pad.setRange(-50, 200)
-        self.spin_panel_bg_pad.setValue(0)
-        self.spin_panel_bg_pad.setSuffix(" px")
-        self.spin_panel_bg_pad.setToolTip(
-            "背景相对数据四周的外扩边距（随面板缩放等比变化），负值 = 向内收")
-        self.spin_panel_bg_pad.valueChanged.connect(
-            lambda *_: self._on_panel_bg_changed())
-        bf.addRow("外扩边距", self.spin_panel_bg_pad)
-        self.spin_panel_bg_alpha = QSpinBox()
-        self.spin_panel_bg_alpha.setRange(0, 100)
-        self.spin_panel_bg_alpha.setValue(45)
-        self.spin_panel_bg_alpha.setSuffix(" %")
-        self.spin_panel_bg_alpha.setToolTip("背景不透明度：0 = 全透明，100 = 不透明")
-        self.spin_panel_bg_alpha.valueChanged.connect(
-            lambda *_: self._on_panel_bg_changed())
-        bf.addRow("不透明度", self.spin_panel_bg_alpha)
-        self._panel_bg_color = QColor(128, 128, 128)
-        self.btn_panel_bg_color = QPushButton("背景颜色…")
-        self.btn_panel_bg_color.setToolTip("面板背景条的颜色")
-        self.btn_panel_bg_color.clicked.connect(self._on_pick_panel_bg_color)
-        self._refresh_panel_bg_btn()
-        bf.addRow("背景颜色", self.btn_panel_bg_color)
-        self._page_panel.addWidget(bg)
-
-        # 动态坡度仪（样式二选一：半圆弧仪表 / HUD 深色卡片，随坡度实时变化）
-        gg = QGroupBox("动态坡度仪")
-        gf = QFormLayout(gg)
-        self.chk_slope_gauge = QCheckBox("显示动态坡度仪")
-        self.chk_slope_gauge.setChecked(bool(self.settings.get("show_slope_gauge", True)))
-        self.chk_slope_gauge.setToolTip(
-            "动态坡度仪（半圆弧仪表 / HUD 卡片），独立于数据面板，可单独拖动位置")
-        self.chk_slope_gauge.toggled.connect(self._on_slope_gauge_toggled)
-        gf.addRow(self.chk_slope_gauge)
-        self.chk_gauge_preview = QCheckBox("画布预览播放（循环）")
-        self.chk_gauge_preview.setChecked(False)
-        self.chk_gauge_preview.setToolTip(
-            "让坡度仪在画布上循环播放整段轨迹的坡度变化，便于查看过渡效果（不影响视频输出）")
-        self.chk_gauge_preview.toggled.connect(self._on_gauge_preview_toggled)
-        gf.addRow(self.chk_gauge_preview)
-        self.combo_gauge_style = QComboBox()
-        self.combo_gauge_style.addItem("坡度剖面卡（方案A）", "profile")
-        self.combo_gauge_style.addItem("半圆弧仪表（方案B）", "arc")
-        self.combo_gauge_style.addItem("HUD 深色卡片（方案D）", "card")
-        self.combo_gauge_style.setToolTip(
-            "坡度仪外观样式，切换后画布立即预览（半圆弧 = 正方形占位，HUD卡片 = 横宽占位）")
-        self.combo_gauge_style.currentIndexChanged.connect(
-            self._on_gauge_style_changed)
-        gf.addRow("仪表样式", self.combo_gauge_style)
-        self.spin_gauge_size = QSpinBox()
-        self.spin_gauge_size.setRange(60, 600)
-        self.spin_gauge_size.setValue(_num(self.settings, "slope_gauge_size", 140))
-        self.spin_gauge_size.setSuffix(" px")
-        self.spin_gauge_size.setToolTip("坡度仪的边长（基准 px，也可在画布上滚轮调整）")
-        self.spin_gauge_size.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("仪表大小", self.spin_gauge_size)
-        self.spin_gauge_label_size = QSpinBox()
-        self.spin_gauge_label_size.setRange(8, 60)
-        self.spin_gauge_label_size.setValue(20)
-        self.spin_gauge_label_size.setSuffix(" px")
-        self.spin_gauge_label_size.setToolTip("「坡度」标签文字的字号（基准 px）")
-        self.spin_gauge_label_size.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("标签字号", self.spin_gauge_label_size)
-        self.spin_gauge_value_size = QSpinBox()
-        self.spin_gauge_value_size.setRange(8, 72)
-        self.spin_gauge_value_size.setValue(24)
-        self.spin_gauge_value_size.setSuffix(" px")
-        self.spin_gauge_value_size.setToolTip("坡度百分比数值的字号（基准 px）")
-        self.spin_gauge_value_size.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("数值字号", self.spin_gauge_value_size)
-        self.spin_gauge_value_dy = QSpinBox()
-        self.spin_gauge_value_dy.setRange(-200, 200)
-        self.spin_gauge_value_dy.setValue(0)
-        self.spin_gauge_value_dy.setSuffix(" px")
-        self.spin_gauge_value_dy.setToolTip("坡度数值的垂直位置偏移（正值下移）")
-        self.spin_gauge_value_dy.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("数值高度", self.spin_gauge_value_dy)
-        self.spin_gauge_label_dy = QSpinBox()
-        self.spin_gauge_label_dy.setRange(-200, 200)
-        self.spin_gauge_label_dy.setValue(0)
-        self.spin_gauge_label_dy.setSuffix(" px")
-        self.spin_gauge_label_dy.setToolTip("「坡度」标签的垂直位置偏移（正值下移）")
-        self.spin_gauge_label_dy.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("标签高度", self.spin_gauge_label_dy)
-        self.spin_gauge_alpha = QSpinBox()
-        self.spin_gauge_alpha.setRange(0, 100)
-        self.spin_gauge_alpha.setValue(85)
-        self.spin_gauge_alpha.setSuffix(" %")
-        self.spin_gauge_alpha.setToolTip(
-            "彩色刻度弧 / 渐变指示条 / 卡片底的不透明度：0 = 全透明，100 = 不透明")
-        self.spin_gauge_alpha.valueChanged.connect(self._on_gauge_style_changed)
-        gf.addRow("彩色不透明度", self.spin_gauge_alpha)
-        # 整体亮度：100% = 原色，越低越暗（不影响透明度）
-        self.spin_gauge_brightness = QSpinBox()
-        self.spin_gauge_brightness.setRange(20, 100)
-        self.spin_gauge_brightness.setValue(82)
-        self.spin_gauge_brightness.setSuffix(" %")
-        self.spin_gauge_brightness.setToolTip(
-            "坡度仪整体亮度：100 = 原色，越低越暗（数值/刻度/卡片底同步变暗）")
-        self.spin_gauge_brightness.valueChanged.connect(
-            self._on_gauge_style_changed)
-        gf.addRow("亮度", self.spin_gauge_brightness)
-        # 颜色配置：色阶冷端（下坡）/ 暖端（上坡）；数值颜色由 5 档色阶自动连续渐变
-        self._gauge_colors = {
-            "edge_top": QColor(*GAUGE_WARM_DEFAULT),
-            "edge_bottom": QColor(*GAUGE_COLD_DEFAULT),
-        }
-        self.btn_gauge_color = {}
-        for key, text in [("edge_top", "暖端颜色"),
-                          ("edge_bottom", "冷端颜色")]:
-            btn = QPushButton(f"{text}…")
-            btn.clicked.connect(lambda _, k=key: self._on_pick_gauge_color(k))
-            self.btn_gauge_color[key] = btn
-            gf.addRow(text, btn)
-        self._refresh_gauge_color_btns()
-        self._page_panel_gauge.addWidget(gg)
-
-        # 海拔一览图（整条路线海拔剖面 + 跟随视频位置移动的标记）
-        eg = QGroupBox("海拔一览图")
-        ef = QFormLayout(eg)
-        self.chk_elev_profile = QCheckBox("显示海拔一览图")
-        self.chk_elev_profile.setChecked(
-            bool(self.settings.get("show_elev_profile", True)))
-        self.chk_elev_profile.setToolTip(
-            "整条路线的海拔剖面（山形剪影），标记随视频当前位置移动，\n"
-            "可单独拖动位置、滚轮等比缩放")
-        self.chk_elev_profile.toggled.connect(self._on_elev_profile_toggled)
-        ef.addRow(self.chk_elev_profile)
-        self.spin_elev_w = QSpinBox()
-        self.spin_elev_w.setRange(220, 1400)
-        self.spin_elev_w.setValue(_num(self.settings, "elev_profile_w", 360))
-        self.spin_elev_w.setSuffix(" px")
-        self.spin_elev_w.setToolTip("面板宽度（也可在画布上滚轮等比缩放）")
-        self.spin_elev_w.valueChanged.connect(self._on_elev_profile_style_changed)
-        ef.addRow("面板宽度", self.spin_elev_w)
-        self.spin_elev_h = QSpinBox()
-        self.spin_elev_h.setRange(90, 800)
-        self.spin_elev_h.setValue(_num(self.settings, "elev_profile_h", 190))
-        self.spin_elev_h.setSuffix(" px")
-        self.spin_elev_h.setToolTip("面板高度（滚轮缩放时按宽高比同步变化）")
-        self.spin_elev_h.valueChanged.connect(self._on_elev_profile_style_changed)
-        ef.addRow("面板高度", self.spin_elev_h)
-        # 各档文字字号倍率（100% = 随面板尺寸自动推导的基准字号）
-        self._elev_scale_spins = {}
-        for _key, _label, _tip in (
-                ("elev_title_scale", "海拔字号", "左上当前海拔数值的字号倍率"),
-                ("elev_stat_scale", "统计字号", "右上「最高 xxx m」字号倍率"),
-                ("elev_axis_scale", "刻度字号", "左侧海拔刻度与底部里程字号倍率")):
-            sp = QSpinBox()
-            sp.setRange(50, 250)
-            sp.setValue(100)
-            sp.setSuffix(" %")
-            sp.setToolTip(_tip)
-            sp.valueChanged.connect(self._on_elev_profile_style_changed)
-            ef.addRow(_label, sp)
-            self._elev_scale_spins[_key] = sp
-        self._page_panel_extra.addWidget(eg)
-
-        # 进度环（当前里程 / 全程里程；样式：经典满环 / 紧凑胶囊）
-        rg = QGroupBox("进度环")
-        rf = QFormLayout(rg)
-        self.chk_progress_ring = QCheckBox("显示进度环")
-        self.chk_progress_ring.setChecked(
-            bool(self.settings.get("show_progress_ring", True)))
-        self.chk_progress_ring.setToolTip(
-            "当前里程 / 全程里程的环形进度仪表，\n"
-            "可单独拖动位置、滚轮调整大小")
-        self.chk_progress_ring.toggled.connect(self._on_progress_ring_toggled)
-        rf.addRow(self.chk_progress_ring)
-        self.combo_ring_style = QComboBox()
-        self.combo_ring_style.addItem("经典满环", "circle")
-        self.combo_ring_style.addItem("紧凑胶囊", "capsule")
-        _sty = self.settings.get("progress_ring_style", "circle")
-        self.combo_ring_style.setCurrentIndex(1 if _sty == "capsule" else 0)
-        self.combo_ring_style.setToolTip("经典满环：圆环 + 中心里程数字；\n"
-                                         "紧凑胶囊：横向小环 + 里程，占位最小")
-        self.combo_ring_style.currentIndexChanged.connect(
-            self._on_ring_style_changed)
-        rf.addRow("样式", self.combo_ring_style)
-        self.spin_ring_size = QSpinBox()
-        self.spin_ring_size.setRange(60, 600)
-        self.spin_ring_size.setValue(_num(self.settings, "progress_ring_size", 140))
-        self.spin_ring_size.setSuffix(" px")
-        self.spin_ring_size.setToolTip("进度环的基准尺寸（也可在画布上滚轮调整）")
-        self.spin_ring_size.valueChanged.connect(self._on_ring_style_changed)
-        rf.addRow("仪表大小", self.spin_ring_size)
-        self._ring_color = QColor(*RING_PROGRESS_DEFAULT)
-        self.btn_ring_color = QPushButton("进度颜色…")
-        self.btn_ring_color.setToolTip("进度弧颜色（轨道固定为半透明白）")
-        self.btn_ring_color.clicked.connect(self._on_pick_ring_color)
-        rf.addRow("进度颜色", self.btn_ring_color)
-        self._refresh_ring_color_btn()
-        self._page_panel_extra.addWidget(rg)
-
-        # 心率卡（心率由速度 + 坡度模型推导；卡片内不显示速度/坡度）
-        hg = QGroupBox("心率卡")
-        hf = QFormLayout(hg)
-        self.chk_heart_card = QCheckBox("显示心率卡")
-        self.chk_heart_card.setChecked(
-            bool(self.settings.get("show_heart_card", True)))
-        self.chk_heart_card.setToolTip(
-            "实时心率卡（心跳声呐 / 心电波形），\n"
-            "心率由运动速度与坡度推导，可单独拖动位置、滚轮等比缩放")
-        self.chk_heart_card.toggled.connect(self._on_heart_card_toggled)
-        hf.addRow(self.chk_heart_card)
-        self.combo_hr_style = QComboBox()
-        self.combo_hr_style.addItem("心跳声呐（推荐）", "pulse")
-        self.combo_hr_style.addItem("心电波形（ECG）", "ecg")
-        _hs = self.settings.get("hr_card_style", "pulse")
-        _hs_idx = self.combo_hr_style.findData(_hs)
-        self.combo_hr_style.setCurrentIndex(max(0, _hs_idx))
-        self.combo_hr_style.setToolTip(
-            "心跳声呐：脉冲圈 + 心率弧 + 大号 bpm；心电波形：传统 ECG 走纸样式")
-        self.combo_hr_style.currentIndexChanged.connect(self._on_heart_params_changed)
-        hf.addRow("样式", self.combo_hr_style)
-        self.chk_hr_preview = QCheckBox("画布预览播放（循环）")
-        self.chk_hr_preview.setChecked(False)
-        self.chk_hr_preview.setToolTip(
-            "让心率卡在画布上循环播放整段轨迹的心率变化，便于查看节奏过渡（不影响视频输出）")
-        self.chk_hr_preview.toggled.connect(self._on_hr_preview_toggled)
-        hf.addRow(self.chk_hr_preview)
-        self.spin_hr_w = QSpinBox()
-        self.spin_hr_w.setRange(150, 800)
-        self.spin_hr_w.setValue(_num(self.settings, "hr_card_w", 300))
-        self.spin_hr_w.setSuffix(" px")
-        self.spin_hr_w.setToolTip("卡片宽度（也可在画布上滚轮等比缩放）")
-        self.spin_hr_w.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("卡片宽度", self.spin_hr_w)
-        self.spin_hr_h = QSpinBox()
-        self.spin_hr_h.setRange(85, 460)
-        self.spin_hr_h.setValue(_num(self.settings, "hr_card_h", 170))
-        self.spin_hr_h.setSuffix(" px")
-        self.spin_hr_h.setToolTip("卡片高度（滚轮缩放时按宽高比同步变化）")
-        self.spin_hr_h.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("卡片高度", self.spin_hr_h)
-        # 人体参数：决定 HRmax / 静息 / 有氧能力 / 心率惯性
-        self.spin_hr_age = QSpinBox()
-        self.spin_hr_age.setRange(10, 90)
-        self.spin_hr_age.setValue(_num(self.settings, "hr_age", 35))
-        self.spin_hr_age.setSuffix(" 岁")
-        self.spin_hr_age.setToolTip("年龄：用于估算最大心率 HRmax = 208 - 0.7×年龄")
-        self.spin_hr_age.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("年龄", self.spin_hr_age)
-        self.spin_hr_rest = QSpinBox()
-        self.spin_hr_rest.setRange(40, 110)
-        self.spin_hr_rest.setValue(_num(self.settings, "hr_rest", 62))
-        self.spin_hr_rest.setSuffix(" bpm")
-        self.spin_hr_rest.setToolTip("静息心率：运动强度为零时的心率基线")
-        self.spin_hr_rest.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("静息心率", self.spin_hr_rest)
-        self.spin_hr_vo2max = QSpinBox()
-        self.spin_hr_vo2max.setRange(20, 80)
-        self.spin_hr_vo2max.setValue(_num(self.settings, "hr_vo2max", 42))
-        self.spin_hr_vo2max.setSuffix(" ml/kg/min")
-        self.spin_hr_vo2max.setToolTip("最大摄氧量：越高同样速度/坡度下心率越低")
-        self.spin_hr_vo2max.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("最大摄氧量", self.spin_hr_vo2max)
-        self.spin_hr_tau_up = QSpinBox()
-        self.spin_hr_tau_up.setRange(5, 300)
-        self.spin_hr_tau_up.setValue(_num(self.settings, "hr_tau_up", 40))
-        self.spin_hr_tau_up.setSuffix(" s")
-        self.spin_hr_tau_up.setToolTip("心率上升时间常数：越小爬升时心率跟得越快")
-        self.spin_hr_tau_up.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("上升常数", self.spin_hr_tau_up)
-        self.spin_hr_tau_down = QSpinBox()
-        self.spin_hr_tau_down.setRange(10, 600)
-        self.spin_hr_tau_down.setValue(_num(self.settings, "hr_tau_down", 100))
-        self.spin_hr_tau_down.setSuffix(" s")
-        self.spin_hr_tau_down.setToolTip("心率下降时间常数：通常比上升慢（恢复更慢）")
-        self.spin_hr_tau_down.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("下降常数", self.spin_hr_tau_down)
-        self.spin_hr_alt = QSpinBox()
-        self.spin_hr_alt.setRange(0, 20)
-        self.spin_hr_alt.setValue(int(round(_num(self.settings, "hr_alt_k", 0.0) * 100)))
-        self.spin_hr_alt.setSuffix(" %/1000m")
-        self.spin_hr_alt.setToolTip(
-            "海拔修正：海拔超过 1500m 后每升高 1000m 心率上浮的百分比（0 = 关闭）")
-        self.spin_hr_alt.valueChanged.connect(self._on_heart_params_changed)
-        hf.addRow("海拔系数", self.spin_hr_alt)
-        self._page_panel_extra.addWidget(hg)
-
-        # 心率卡外观（卡底 / 脉冲圈 / 文字，全部实时作用于画布预览与成片）
-        hg2 = QGroupBox("心率卡外观")
-        hf2 = QFormLayout(hg2)
-        self._hr_bg_color = QColor(14, 18, 26)
-        self._hr_border_color = QColor(255, 255, 255)
-        self._hr_label_color = QColor(147, 160, 180)
-        self.btn_hr_bg_color = QPushButton()
-        self.btn_hr_bg_color.setToolTip("卡片背景颜色（ECG 样式共用）")
-        self.btn_hr_bg_color.clicked.connect(
-            lambda: self._on_pick_hr_color("bg"))
-        hf2.addRow("背景颜色", self.btn_hr_bg_color)
-        self.spin_hr_bg_alpha = QSpinBox()
-        self.spin_hr_bg_alpha.setRange(0, 100)
-        self.spin_hr_bg_alpha.setValue(_num(self.settings, "hr_card_bg_alpha", 87))
-        self.spin_hr_bg_alpha.setSuffix(" %")
-        self.spin_hr_bg_alpha.setToolTip("背景不透明度（0 = 全透明，只留脉冲与文字）")
-        self.spin_hr_bg_alpha.valueChanged.connect(self._on_heart_appearance_changed)
-        hf2.addRow("背景透明度", self.spin_hr_bg_alpha)
-        self.btn_hr_border_color = QPushButton()
-        self.btn_hr_border_color.setToolTip("卡片边框颜色（ECG 样式共用）")
-        self.btn_hr_border_color.clicked.connect(
-            lambda: self._on_pick_hr_color("border"))
-        hf2.addRow("边框颜色", self.btn_hr_border_color)
-        self.spin_hr_border_alpha = QSpinBox()
-        self.spin_hr_border_alpha.setRange(0, 100)
-        self.spin_hr_border_alpha.setValue(
-            _num(self.settings, "hr_card_border_alpha", 16))
-        self.spin_hr_border_alpha.setSuffix(" %")
-        self.spin_hr_border_alpha.setToolTip("边框不透明度（0 = 无边框）")
-        self.spin_hr_border_alpha.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("边框透明度", self.spin_hr_border_alpha)
-        self.spin_hr_radius = QSpinBox()
-        self.spin_hr_radius.setRange(0, 60)
-        self.spin_hr_radius.setValue(_num(self.settings, "hr_card_radius", 13))
-        self.spin_hr_radius.setSuffix(" px")
-        self.spin_hr_radius.setToolTip("卡片圆角半径（0 = 直角）")
-        self.spin_hr_radius.valueChanged.connect(self._on_heart_appearance_changed)
-        hf2.addRow("圆角半径", self.spin_hr_radius)
-        self.spin_hr_pulse_scale = QSpinBox()
-        self.spin_hr_pulse_scale.setRange(50, 140)
-        self.spin_hr_pulse_scale.setSingleStep(5)
-        self.spin_hr_pulse_scale.setValue(
-            _num(self.settings, "hr_pulse_scale", 100))
-        self.spin_hr_pulse_scale.setSuffix(" %")
-        self.spin_hr_pulse_scale.setToolTip("脉冲波动图案整体大小（相对设计稿基准）")
-        self.spin_hr_pulse_scale.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("脉冲圈大小", self.spin_hr_pulse_scale)
-        self.spin_hr_pulse_width = QDoubleSpinBox()
-        self.spin_hr_pulse_width.setRange(0.5, 8.0)
-        self.spin_hr_pulse_width.setSingleStep(0.2)
-        self.spin_hr_pulse_width.setDecimals(1)
-        self.spin_hr_pulse_width.setValue(
-            _num(self.settings, "hr_pulse_width", 1.8))
-        self.spin_hr_pulse_width.setSuffix(" px")
-        self.spin_hr_pulse_width.setToolTip("脉冲圈线宽")
-        self.spin_hr_pulse_width.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("脉冲圈线宽", self.spin_hr_pulse_width)
-        self.spin_hr_pulse_alpha = QSpinBox()
-        self.spin_hr_pulse_alpha.setRange(0, 100)
-        self.spin_hr_pulse_alpha.setValue(
-            _num(self.settings, "hr_pulse_alpha", 63))
-        self.spin_hr_pulse_alpha.setSuffix(" %")
-        self.spin_hr_pulse_alpha.setToolTip("脉冲圈峰值不透明度（越大越显眼）")
-        self.spin_hr_pulse_alpha.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("脉冲圈透明度", self.spin_hr_pulse_alpha)
-        self.spin_hr_heart_scale = QSpinBox()
-        self.spin_hr_heart_scale.setRange(50, 200)
-        self.spin_hr_heart_scale.setSingleStep(5)
-        self.spin_hr_heart_scale.setValue(
-            _num(self.settings, "hr_heart_scale", 100))
-        self.spin_hr_heart_scale.setSuffix(" %")
-        self.spin_hr_heart_scale.setToolTip("中心心形大小（相对设计稿基准）")
-        self.spin_hr_heart_scale.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("心形大小", self.spin_hr_heart_scale)
-        self.spin_hr_label_size = QSpinBox()
-        self.spin_hr_label_size.setRange(6, 26)
-        self.spin_hr_label_size.setValue(
-            _num(self.settings, "hr_label_size", 10))
-        self.spin_hr_label_size.setSuffix(" px")
-        self.spin_hr_label_size.setToolTip("「实时心率」文字大小")
-        self.spin_hr_label_size.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("标签文字大小", self.spin_hr_label_size)
-        self.spin_hr_value_size = QSpinBox()
-        self.spin_hr_value_size.setRange(12, 64)
-        self.spin_hr_value_size.setValue(
-            _num(self.settings, "hr_value_size", 28))
-        self.spin_hr_value_size.setSuffix(" px")
-        self.spin_hr_value_size.setToolTip("实时心率数字大小")
-        self.spin_hr_value_size.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("数字大小", self.spin_hr_value_size)
-        self.spin_hr_unit_size = QDoubleSpinBox()
-        self.spin_hr_unit_size.setRange(5.0, 20.0)
-        self.spin_hr_unit_size.setSingleStep(0.5)
-        self.spin_hr_unit_size.setDecimals(1)
-        self.spin_hr_unit_size.setValue(
-            _num(self.settings, "hr_unit_size", 9.5))
-        self.spin_hr_unit_size.setSuffix(" px")
-        self.spin_hr_unit_size.setToolTip("「bpm」单位文字大小")
-        self.spin_hr_unit_size.valueChanged.connect(
-            self._on_heart_appearance_changed)
-        hf2.addRow("单位文字大小", self.spin_hr_unit_size)
-        self.btn_hr_label_color = QPushButton()
-        self.btn_hr_label_color.setToolTip("「实时心率」与「bpm」文字颜色")
-        self.btn_hr_label_color.clicked.connect(
-            lambda: self._on_pick_hr_color("label"))
-        hf2.addRow("标签颜色", self.btn_hr_label_color)
-        self._page_panel_extra.addWidget(hg2)
-        self._refresh_hr_color_btns()
-
-        # 轨迹（设置窗口「轨迹与标注」页）
-        tg = QGroupBox("轨迹")
-        tf = QFormLayout(tg)
-        self.spin_line_width = QSpinBox()
-        self.spin_line_width.setRange(2, 30)
-        self.spin_line_width.setValue(_num(self.settings, "line_width", 16))
-        self.spin_line_width.setSuffix(" px")
-        self.spin_line_width.setToolTip("轨迹基础线宽（未走段），已走过段会粗 1px")
-        self.spin_line_width.valueChanged.connect(self._on_line_width_changed)
-        tf.addRow("轨迹粗细", self.spin_line_width)
-        # 轨迹缩放：与画布滚轮双向联动
-        self.spin_traj_scale = QSpinBox()
-        self.spin_traj_scale.setRange(10, 1000)
-        self.spin_traj_scale.setSingleStep(5)
-        self.spin_traj_scale.setValue(100)
-        self.spin_traj_scale.setSuffix(" %")
-        self.spin_traj_scale.setToolTip(
-            "轨迹整体缩放（基准 100%）；也可在画布上对轨迹滚轮缩放")
-        self.spin_traj_scale.valueChanged.connect(self._on_traj_scale_changed)
-        tf.addRow("轨迹缩放", self.spin_traj_scale)
-        # 轨迹颜色：未走 / 已走 / 起点 / 终点
-        self._traj_colors = {
-            "unvisited": QColor(180, 100, 255),
-            "visited": QColor(255, 70, 70),
-            "start": QColor(100, 240, 120),
-            "end": QColor(240, 80, 80),
-        }
-        self.btn_traj_color = {}
-        for key, text in [("unvisited", "未走轨迹颜色"),
-                          ("visited", "已走轨迹颜色"),
-                          ("start", "起点颜色"),
-                          ("end", "终点颜色")]:
-            btn = QPushButton(f"{text}…")
-            btn.setToolTip(f"{text}（起点/终点为带白边的圆点）")
-            btn.clicked.connect(lambda _, k=key: self._on_pick_traj_color(k))
-            self.btn_traj_color[key] = btn
-            tf.addRow(text, btn)
-        self._refresh_traj_color_btns()
-        self._page_track.addWidget(tg)
-
-        # 关键节点（设置窗口「轨迹与标注」页）
-        kg = QGroupBox("关键节点")
-        kv = QVBoxLayout(kg)
-        nk_form = QFormLayout()
-        self.spin_node_font = QSpinBox()
-        self.spin_node_font.setRange(10, 60)
-        self.spin_node_font.setValue(_num(self.settings, "node_font_size", 41))
-        self.spin_node_font.setSuffix(" px")
-        self.spin_node_font.setToolTip("关键节点名称的字号（白字 + 半透明黑底条，随轨迹缩放）")
-        self.spin_node_font.valueChanged.connect(self._on_node_font_size_changed)
-        nk_form.addRow("节点字号", self.spin_node_font)
-        # 标注颜色（调色板）：标记圆点与名称同色
-        try:
-            nc = self.settings.get("node_color") or [255, 200, 60]
-            self._node_color = QColor(int(nc[0]), int(nc[1]), int(nc[2]))
-        except (TypeError, ValueError, IndexError):
-            self._node_color = QColor(255, 200, 60)
-        self.btn_node_color = QPushButton("标注颜色…")
-        self.btn_node_color.setToolTip("标注圆点的颜色（文字固定为白字 + 半透明黑底条）")
-        self.btn_node_color.clicked.connect(self._on_pick_node_color)
-        self._refresh_node_color_btn()
-        nk_form.addRow("标注颜色", self.btn_node_color)
-        kv.addLayout(nk_form)
-        btn_edit_nodes = QPushButton("📍 添加关键节点…")
-        btn_edit_nodes.setToolTip("打开节点编辑器：右键点击轨迹添加 / JSON 编辑 / 地图背景")
-        btn_edit_nodes.clicked.connect(self._open_node_editor)
-        kv.addWidget(btn_edit_nodes)
-        self._page_track.addWidget(kg)
-
-        # 地图导航
-        mg = QGroupBox("地图导航")
-        mf = QFormLayout(mg)
-        self.chk_map = QCheckBox("显示地图导航面板")
-        self.chk_map.setChecked(bool(self.settings.get("show_map", False)))
-        self.chk_map.toggled.connect(self._on_map_toggled)
-        mf.addRow(self.chk_map)
-        self.chk_map_traj = QCheckBox("在地图上显示轨迹")
-        self.chk_map_traj.setChecked(
-            bool(self.settings.get("map_show_trajectory", False)))
-        self.chk_map_traj.setToolTip(
-            "在地图导航面板上叠加轨迹折线（未走色 + 已走色）\n"
-            "画布预览与视频输出同步生效")
-        self.chk_map_traj.toggled.connect(self._on_map_traj_toggled)
-        mf.addRow(self.chk_map_traj)
-        # 轨迹前视距离：0 = 全部轨迹；>0 只显示当前位置前方该距离内的轨迹
-        self.spin_map_traj_ahead = QSpinBox()
-        self.spin_map_traj_ahead.setRange(0, 20000)
-        self.spin_map_traj_ahead.setSingleStep(10)
-        self.spin_map_traj_ahead.setSuffix(" 米")
-        self.spin_map_traj_ahead.setSpecialValueText("全部")
-        self.spin_map_traj_ahead.setValue(
-            int(_num(self.settings, "map_traj_ahead_m", 0)))
-        self.spin_map_traj_ahead.setToolTip(
-            "只显示当前位置前方多远内的轨迹\n"
-            "「全部」= 显示完整轨迹；填 50 = 只显示前方 50 米内的轨迹\n"
-            "画布预览与视频输出同步生效")
-        self.spin_map_traj_ahead.setEnabled(self.chk_map_traj.isChecked())
-        self.spin_map_traj_ahead.valueChanged.connect(
-            self._on_map_traj_ahead_changed)
-        mf.addRow("轨迹显示距离", self.spin_map_traj_ahead)
-        self.spin_map_zoom = QSpinBox()
-        self.spin_map_zoom.setRange(3, 18)
-        self.spin_map_zoom.setSingleStep(1)
-        self.spin_map_zoom.setValue(_num(self.settings, "map_zoom", 15))
-        self.spin_map_zoom.setToolTip("地图缩放级别（3=世界，18=街道）；越大越放大")
-        self.spin_map_zoom.valueChanged.connect(self._on_map_zoom_changed)
-        mf.addRow("缩放级别", self.spin_map_zoom)
-        self.spin_map_scale = QSpinBox()
-        self.spin_map_scale.setRange(30, 600)
-        self.spin_map_scale.setSingleStep(5)
-        self.spin_map_scale.setValue(100)
-        self.spin_map_scale.setSuffix(" %")
-        self.spin_map_scale.setToolTip(
-            "地图面板整体缩放（基准 100%）；也可在画布上对地图面板滚轮缩放")
-        self.spin_map_scale.valueChanged.connect(self._on_map_scale_changed)
-        mf.addRow("面板缩放", self.spin_map_scale)
-        # 地图形状：方形 / 圆形
-        self.combo_map_shape = QComboBox()
-        self.combo_map_shape.addItems(["方形", "圆形"])
-        self.combo_map_shape.setCurrentIndex(
-            1 if self.settings.get("map_shape", "rect") == "circle" else 0)
-        self.combo_map_shape.currentIndexChanged.connect(self._on_map_shape_changed)
-        mf.addRow("地图形状", self.combo_map_shape)
-        # 底图样式：标准矢量 / 卫星影像
-        self.combo_map_style = QComboBox()
-        self.combo_map_style.addItem("标准地图", "standard")
-        self.combo_map_style.addItem("卫星影像", "satellite")
-        self.combo_map_style.setCurrentIndex(
-            1 if self.settings.get("map_style", "standard") == "satellite" else 0)
-        self.combo_map_style.setToolTip(
-            "标准地图：浅绿矢量底图，含路名/村庄名等地名标注\n"
-            "卫星影像：真实航拍地形纹理，无地名标注，更贴近实景")
-        self.combo_map_style.currentIndexChanged.connect(self._on_map_style_changed)
-        mf.addRow("底图样式", self.combo_map_style)
-        # 地图上轨迹样式：高对比 / 经典
-        self.combo_map_traj_style = QComboBox()
-        self.combo_map_traj_style.addItem("高对比（白+主色）", "contrast")
-        self.combo_map_traj_style.addItem("经典（同主画布配色）", "classic")
-        self.combo_map_traj_style.setCurrentIndex(
-            0 if self.settings.get("map_traj_style", "contrast") == "contrast" else 1)
-        self.combo_map_traj_style.setToolTip(
-            "高对比：未走=白色、已走=主色，行进语义最强\n"
-            "经典：未走/已走沿用主画布轨迹配色（默认紫/红）")
-        self.combo_map_traj_style.currentIndexChanged.connect(
-            self._on_map_traj_style_changed)
-        mf.addRow("轨迹样式", self.combo_map_traj_style)
-        # 朝向模式：正北朝上 / 运动方向朝上
-        self.combo_map_orient = QComboBox()
-        self.combo_map_orient.addItems(["正北朝上", "运动方向朝上"])
-        self.combo_map_orient.setCurrentIndex(
-            1 if self.settings.get("map_heading_up", False) else 0)
-        self.combo_map_orient.setToolTip(
-            "正北朝上：地图固定不转，箭头指运动方向\n"
-            "运动方向朝上：地图旋转，行进方向始终朝屏幕上方，指北针指示真北")
-        self.combo_map_orient.currentIndexChanged.connect(self._on_map_orient_changed)
-        mf.addRow("朝向模式", self.combo_map_orient)
-        # 文字图例大小：范围不变，取不同 zoom 瓦片再缩放实现
-        self._map_text_deltas = [1, 0, -1, -2]
-        self.combo_map_text = QComboBox()
-        self.combo_map_text.addItems(["较小（更多地名）", "标准", "较大", "特大"])
-        try:
-            self.combo_map_text.setCurrentIndex(
-                self._map_text_deltas.index(
-                    int(self.settings.get("map_text_delta", 0))))
-        except ValueError:
-            self.combo_map_text.setCurrentIndex(1)
-        self.combo_map_text.setToolTip(
-            "地图显示范围不变，只改变文字和图例大小\n（较大/特大会略微降低清晰度）")
-        self.combo_map_text.currentIndexChanged.connect(self._on_map_text_changed)
-        mf.addRow("文字图例", self.combo_map_text)
-        # 位置箭头大小
-        self.spin_map_arrow = QSpinBox()
-        self.spin_map_arrow.setRange(4, 80)
-        self.spin_map_arrow.setSingleStep(2)
-        self.spin_map_arrow.setValue(_num(self.settings, "map_arrow_size", 14))
-        self.spin_map_arrow.setSuffix(" px")
-        self.spin_map_arrow.setToolTip("地图上当前位置方向箭头的大小")
-        self.spin_map_arrow.valueChanged.connect(self._on_map_arrow_changed)
-        mf.addRow("箭头大小", self.spin_map_arrow)
-        self._page_map.addWidget(mg)
-
+        # 外观与仪表配置窗口（与短视频仪表盘共用同一个窗口）
+        self._build_appearance_dialog()
+        # 数据项显示：与 hud_style 里的定义保持一致
+        self.PANEL_FIELDS = tuple(HS.PANEL_FIELD_NAMES)
         # 时长 & 帧率（常用，留在外侧）
         pg = QGroupBox("时长 & 帧率")
         pf = QFormLayout(pg)
@@ -3758,11 +3097,11 @@ class MainWindow(QMainWindow):
         pf.addRow("", self.lbl_frames)
         layout.addWidget(pg)
 
-        # 外观与标注设置入口（数据面板 / 地图导航 / 轨迹与标注 三页，非模态）
-        self.btn_appearance = QPushButton("🎨 外观与标注设置…")
+        # 外观与仪表配置入口（与短视频仪表盘共用同一个窗口，非模态）
+        self.btn_appearance = QPushButton("🎨 外观与仪表配置…")
         self.btn_appearance.setToolTip(
             "数据项与面板背景、地图导航、轨迹与标注等配置项\n"
-            "（非模态窗口，可边调边看画布预览）")
+            "（非模态窗口，可边调边看画布预览；与短视频仪表盘共用同一份配置）")
         self.btn_appearance.clicked.connect(self._open_appearance_dialog)
         layout.addWidget(self.btn_appearance)
 
@@ -3894,424 +3233,104 @@ class MainWindow(QMainWindow):
         self.btn_segments.setEnabled(use_seg)
         self._update_frames_label()
 
-    def _on_line_width_changed(self):
-        """轨迹粗细：同步 renderer 与 GUI 画笔（视频输出用同一数值）。"""
-        if self.renderer is not None:
-            self.renderer.trajectory_width = self.spin_line_width.value()
-            self.trajectory_item._apply_pen()
-            self.scene.update()
-        self._mark_dirty()
+    # ── 外观与仪表配置（与短视频仪表盘共用同一个窗口）──
+    def get_renderer(self):
+        """共享外观窗口读写的渲染器。"""
+        return self.renderer
 
-    # ── 面板背景 ──
-
-    def _on_preview_scaled(self, kind: str, value: float):
-        """画布组件被滚轮缩放 → 回写设置面板数值（屏蔽信号，避免回环）。"""
-        if kind == "elev" and self.renderer is not None:
-            for name, v in (("spin_elev_w", self.renderer.elev_profile_w),
-                            ("spin_elev_h", self.renderer.elev_profile_h)):
-                spin = getattr(self, name, None)
-                if spin is None:
-                    continue
-                spin.blockSignals(True)
-                spin.setValue(int(round(v)))
-                spin.blockSignals(False)
+    def on_appearance_change(self, attr: str) -> None:
+        """共享窗口改动后：同步画布预览项并标脏。"""
+        if self.renderer is None or getattr(self, "_loading", False):
             return
-        if kind == "heart" and self.renderer is not None:
-            for name, v in (("spin_hr_w", self.renderer.hr_card_w),
-                            ("spin_hr_h", self.renderer.hr_card_h)):
-                spin = getattr(self, name, None)
-                if spin is None:
-                    continue
-                spin.blockSignals(True)
-                spin.setValue(int(round(v)))
-                spin.blockSignals(False)
-            return
-        mapping = {"trajectory": ("spin_traj_scale", 100.0),
-                   "panel": ("spin_panel_scale", 100.0),
-                   "map": ("spin_map_scale", 100.0),
-                   "gauge": ("spin_gauge_size", 1.0),
-                   "ring": ("spin_ring_size", 1.0)}
-        entry = mapping.get(kind)
-        if entry is None:
-            return
-        spin = getattr(self, entry[0], None)
-        if spin is None:
-            return
-        v = int(round(value * entry[1]))
-        v = max(spin.minimum(), min(spin.maximum(), v))
-        spin.blockSignals(True)
-        spin.setValue(v)
-        spin.blockSignals(False)
-
-    def _on_traj_scale_changed(self, *_):
-        """轨迹缩放设置项 → 同步画布上的轨迹 item。"""
-        if self.trajectory_item is not None:
-            self.trajectory_item.setScale(self.spin_traj_scale.value() / 100.0)
-            self.trajectory_item._sync()
-        self._mark_dirty()
-
-    def _on_panel_scale_changed(self, *_):
-        """面板缩放设置项 → 同步画布上的数据面板 item。"""
-        if self.panel_item is not None:
-            self.panel_item._s = self.spin_panel_scale.value() / 100.0
+        r = self.renderer
+        item_map = {
+            "show_map": ("map", "map_item", MapPanelItem),
+            "show_slope_gauge": ("gauge", "gauge_item", SlopeGaugeItem),
+            "show_elev_profile": ("elev", "elev_item", ElevProfileItem),
+            "show_progress_ring": ("ring", "ring_item", ProgressRingItem),
+            "show_heart_card": ("heart", "heart_item", HeartCardItem),
+        }
+        if attr in item_map:
+            self._ensure_item(*item_map[attr])
+        if attr == "panel_fields" and self.panel_item is not None:
+            self.panel_item._apply_scale()
+        elif attr == "panel_scale" and self.panel_item is not None:
+            self.panel_item._s = r.panel_scale
             self.panel_item._apply_scale()
             self.panel_item._sync()
-        self._mark_dirty()
-
-    def _on_map_scale_changed(self, *_):
-        """地图面板缩放设置项 → 同步 renderer 与画布地图 item。"""
-        if self.renderer is not None:
-            self.renderer.map_scale = self.spin_map_scale.value() / 100.0
-        if self.map_item is not None:
-            self.map_item._s = self.renderer.map_scale
-            size = self.renderer.map_size * self.map_item._s
+        elif attr == "trajectory_scale" and self.trajectory_item is not None:
+            self.trajectory_item.setScale(r.trajectory_scale)
+            self.trajectory_item._sync()
+        elif attr == "map_scale" and self.map_item is not None:
+            self.map_item._s = r.map_scale
+            size = r.map_size * r.map_scale
             self.map_item.setRect(0, 0, size, size)
             self.map_item._sync()
-            self.map_item.refresh_preview()
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_panel_bg_changed(self):
-        """面板背景宽度/外扩边距/不透明度：同步 renderer 并刷新预览。"""
-        if self.renderer is not None:
-            self.renderer.panel_bg_w = float(self.spin_panel_bg_w.value())
-            self.renderer.panel_bg_pad = float(self.spin_panel_bg_pad.value())
-            self.renderer.panel_bg_alpha_pct = float(
-                self.spin_panel_bg_alpha.value())
-            if self.panel_item is not None:
-                self.panel_item.prepareGeometryChange()
-                self.panel_item.update()
-            self.scene.update()
-        self._mark_dirty()
-
-    def _refresh_panel_bg_btn(self):
-        """颜色按钮背景 = 当前背景色（按钮即色块预览）。"""
-        c = self._panel_bg_color
-        txt = "#000" if (c.red() + c.green() + c.blue()) > 420 else "#fff"
-        self.btn_panel_bg_color.setStyleSheet(
-            f"background-color: {c.name()}; color: {txt};"
-            "border: 1px solid #666; padding: 3px 8px;")
-
-    def _on_pick_panel_bg_color(self):
-        """调色板选面板背景色：同步 renderer 并刷新预览。"""
-        c = QColorDialog.getColor(self._panel_bg_color, self, "选择面板背景颜色")
-        if not c.isValid():
-            return
-        self._panel_bg_color = c
-        self._refresh_panel_bg_btn()
-        if self.renderer is not None:
-            self.renderer.panel_bg_color = (c.red(), c.green(), c.blue())
-            if self.panel_item is not None:
-                self.panel_item.update()
-            self.scene.update()
-        self._mark_dirty()
-
-    # ── 关键节点 ──
-
-    def _on_node_font_size_changed(self):
-        """节点字号：同步 renderer 并即时重建 GUI 节点图形。"""
-        if self.renderer is not None:
-            self.renderer.node_font_size = self.spin_node_font.value()
-            self._rebuild_node_items()
-        self._mark_dirty()
-
-    def _refresh_node_color_btn(self):
-        """颜色按钮背景 = 当前标注色（按钮即色块预览）。"""
-        c = self._node_color
-        # 依据亮度选黑/白文字，保证浅色背景下按钮文字可读
-        txt = "#000" if (c.red() + c.green() + c.blue()) > 420 else "#fff"
-        self.btn_node_color.setStyleSheet(
-            f"background-color: {c.name()}; color: {txt};"
-            "border: 1px solid #666; padding: 3px 8px;")
-
-    def _on_pick_node_color(self):
-        """调色板选色：同步 renderer 并重建节点（圆点+文字同色）。"""
-        c = QColorDialog.getColor(self._node_color, self, "选择标注颜色")
-        if not c.isValid():
-            return
-        self._node_color = c
-        self._refresh_node_color_btn()
-        if self.renderer is not None:
-            self.renderer.node_color = (c.red(), c.green(), c.blue())
-            self._rebuild_node_items()
-        self._mark_dirty()
-
-    def _refresh_traj_color_btns(self):
-        """轨迹颜色按钮背景 = 当前色（按钮即色块预览）。"""
-        for key, btn in self.btn_traj_color.items():
-            c = self._traj_colors[key]
-            txt = "#000" if (c.red() + c.green() + c.blue()) > 420 else "#fff"
-            btn.setStyleSheet(
-                f"background-color: {c.name()}; color: {txt};"
-                "border: 1px solid #666; padding: 3px 8px;")
-
-    def _on_pick_traj_color(self, key: str):
-        """轨迹/起终点颜色选择：同步 renderer 并即时刷新画布预览。"""
-        c = QColorDialog.getColor(self._traj_colors[key], self, "选择颜色")
-        if not c.isValid():
-            return
-        self._traj_colors[key] = c
-        self._refresh_traj_color_btns()
-        if self.renderer is not None:
-            rgb = (c.red(), c.green(), c.blue())
-            attr = {"unvisited": "unvisited_color",
-                    "visited": "visited_color",
-                    "start": "start_color",
-                    "end": "end_color"}[key]
-            setattr(self.renderer, attr, rgb)
-            # 未走轨迹颜色 → 刷新轨迹画笔；起点/终点颜色 → 刷新起终点圆点
-            if key == "unvisited" and self.trajectory_item is not None:
-                self.trajectory_item._apply_pen()
-            elif key in ("start", "end"):
-                self._refresh_start_end_dots()
-            # 地图导航面板叠加了轨迹时，颜色变化也要刷新首帧预览
-            if (self.map_item is not None
-                    and getattr(self.renderer, "map_show_trajectory", False)):
+        if attr == "show_map" or attr.startswith("map_"):
+            if self.map_item is not None:
                 self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _refresh_start_end_dots(self):
-        """按 renderer.start_color/end_color 刷新画布上的起终点圆点刷色。"""
-        if self.renderer is None or self.trajectory_item is None:
-            return
-        dots = getattr(self, "_start_end_dots", None)
-        if not dots:
-            return
-        for (item, _which) in dots:
-            if _which == "start":
-                item.setBrush(QBrush(QColor(*self.renderer.start_color)))
-            else:
-                item.setBrush(QBrush(QColor(*self.renderer.end_color)))
-
-    def _checked_fields(self):
-        """当前勾选的数据项列表（保持固定顺序）。"""
-        return [f for f in self.PANEL_FIELDS if self.panel_checks[f].isChecked()]
-
-    def _on_panel_fields_changed(self):
-        """数据项勾选变化：同步 renderer、面板高度（rect）与画布重绘。"""
-        if self.renderer is None:
-            return
-        self.renderer.panel_fields = self._checked_fields()
-        if self.panel_item is not None:
-            self.panel_item._apply_scale()   # rect 高度随行数变化
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_map_toggled(self, on: bool):
-        """地图导航开关：同步 renderer + 创建/移除 GUI 面板。"""
-        if self.renderer is None:
-            return
-        self.renderer.show_map = on
-        if on and self.map_item is None:
-            # 按设置项中的面板缩放创建，保证数值与画布一致
-            self.renderer.map_scale = self.spin_map_scale.value() / 100.0
-            self.map_item = MapPanelItem(self.renderer)
-            self.scene.addItem(self.map_item)
-            self.map_item.refresh_preview(0)     # 立即渲出首帧预览
-            _notify_main_scale(self.map_item, "map", self.map_item._s)
-        elif not on and self.map_item is not None:
-            self.scene.removeItem(self.map_item)
-            self.map_item = None
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_slope_gauge_toggled(self, on: bool):
-        """动态坡度仪开关：同步 renderer + 创建/移除 GUI 仪表。"""
-        if self.renderer is None:
-            return
-        self.renderer.show_slope_gauge = on
-        if on and self.gauge_item is None:
-            self.gauge_item = SlopeGaugeItem(self.renderer)
-            self.scene.addItem(self.gauge_item)
-        elif not on and self.gauge_item is not None:
-            self.scene.removeItem(self.gauge_item)
-            self.gauge_item = None
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_elev_profile_toggled(self, on: bool):
-        """海拔一览图开关：同步 renderer + 创建/移除 GUI 面板。"""
-        if self.renderer is None:
-            return
-        self.renderer.show_elev_profile = on
-        if on and self.elev_item is None:
-            self.renderer.elev_profile_w = float(self.spin_elev_w.value())
-            self.renderer.elev_profile_h = float(self.spin_elev_h.value())
-            self.elev_item = ElevProfileItem(self.renderer)
-            self.scene.addItem(self.elev_item)
-            self.elev_item.refresh_preview()
-        elif not on and self.elev_item is not None:
-            self.scene.removeItem(self.elev_item)
-            self.elev_item = None
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_elev_profile_style_changed(self, *_):
-        """海拔一览图宽/高变化 → 同步 renderer + 重建预览。"""
-        if self.renderer is None:
-            return
-        r = self.renderer
-        r.elev_profile_w = float(self.spin_elev_w.value())
-        r.elev_profile_h = float(self.spin_elev_h.value())
-        for _key, sp in self._elev_scale_spins.items():
-            setattr(r, _key, sp.value() / 100.0)
-        if self.elev_item is not None:
-            self.elev_item.prepareGeometryChange()
-            self.elev_item.setRect(0, 0, r.elev_profile_w, r.elev_profile_h)
-            self.elev_item.refresh_preview()
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_progress_ring_toggled(self, on: bool):
-        """进度环开关：同步 renderer + 创建/移除 GUI 仪表。"""
-        if self.renderer is None:
-            return
-        self.renderer.show_progress_ring = on
-        if on and self.ring_item is None:
-            self.ring_item = ProgressRingItem(self.renderer)
-            self.scene.addItem(self.ring_item)
-            self.ring_item.refresh_preview()
-        elif not on and self.ring_item is not None:
-            self.scene.removeItem(self.ring_item)
-            self.ring_item = None
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_ring_style_changed(self, *_):
-        """进度环样式/大小/颜色变化 → 同步 renderer + 重建 GUI 预览。"""
-        if self.renderer is None:
-            return
-        r = self.renderer
-        r.progress_ring_style = self.combo_ring_style.currentData() or "circle"
-        r.progress_ring_size = float(self.spin_ring_size.value())
-        c = self._ring_color
-        r.ring_progress_color = (c.red(), c.green(), c.blue())
-        if self.ring_item is not None:
-            self.ring_item._relayout()
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_pick_ring_color(self):
-        """进度环进度颜色按钮：调色板选择 → 写回 renderer。"""
-        c = QColorDialog.getColor(self._ring_color, self, "选择进度颜色")
-        if c.isValid():
-            self._ring_color = c
-            self._refresh_ring_color_btn()
-            self._on_ring_style_changed()
-
-    def _refresh_ring_color_btn(self):
-        """进度颜色按钮背景 = 当前色（按钮即色块预览）。"""
-        c = self._ring_color
-        txt = "#000" if (c.red() + c.green() + c.blue()) > 420 else "#fff"
-        self.btn_ring_color.setStyleSheet(
-            f"background-color: {c.name()}; color: {txt};"
-            "border: 1px solid #666; padding: 3px 8px;")
-
-    # ── 模拟心电卡 ──
-
-    def _on_heart_card_toggled(self, on: bool):
-        """心率卡开关：同步 renderer + 创建/移除 GUI 预览。"""
-        if self.renderer is None:
-            return
-        self.renderer.show_heart_card = on
-        if on and self.heart_item is None:
-            self.heart_item = HeartCardItem(self.renderer)
-            self.scene.addItem(self.heart_item)
-            self.heart_item.refresh_preview()
-        elif not on and self.heart_item is not None:
-            self.scene.removeItem(self.heart_item)
-            self.heart_item = None
-        self.scene.update()
-        self._mark_dirty()
-
-    def _on_heart_params_changed(self, *_):
-        """卡片尺寸/样式/人体参数变化 → 写回 renderer、重算心率并刷新预览。"""
-        if self.renderer is None:
-            return
-        r = self.renderer
-        r.hr_card_style = self.combo_hr_style.currentData() or "pulse"
-        r.hr_card_w = float(self.spin_hr_w.value())
-        r.hr_card_h = float(self.spin_hr_h.value())
-        r.hr_age = float(self.spin_hr_age.value())
-        r.hr_rest = float(self.spin_hr_rest.value())
-        r.hr_vo2max = float(self.spin_hr_vo2max.value())
-        r.hr_tau_up = float(self.spin_hr_tau_up.value())
-        r.hr_tau_down = float(self.spin_hr_tau_down.value())
-        r.hr_alt_k = self.spin_hr_alt.value() / 100.0
-        r.hr_recompute()
-        if self.heart_item is not None:
-            self.heart_item.sync_layout()
-        self.scene.update()
-        self._mark_dirty()
-
-    # ── 心率卡外观 ──
-
-    def _refresh_hr_color_btns(self):
-        """刷新「背景 / 边框 / 标签」三枚颜色按钮的显示色。"""
-        for attr, color in (("btn_hr_bg_color", self._hr_bg_color),
-                            ("btn_hr_border_color", self._hr_border_color),
-                            ("btn_hr_label_color", self._hr_label_color)):
-            btn = getattr(self, attr, None)
-            if btn is None:
-                continue
-            txt = "#000" if (color.red() + color.green()
-                             + color.blue()) > 420 else "#fff"
-            btn.setStyleSheet(
-                f"background-color: {color.name()}; color: {txt};"
-                "border: 1px solid #666; padding: 3px 8px;")
-
-    def _on_pick_hr_color(self, kind: str):
-        """选心率卡颜色：kind = bg / border / label。"""
-        cur = {"bg": self._hr_bg_color, "border": self._hr_border_color,
-               "label": self._hr_label_color}[kind]
-        title = {"bg": "选择心率卡背景颜色", "border": "选择心率卡边框颜色",
-                 "label": "选择心率卡标签颜色"}[kind]
-        c = QColorDialog.getColor(cur, self, title)
-        if not c.isValid():
-            return
-        setattr(self, f"_hr_{kind}_color", c)
-        self._refresh_hr_color_btns()
-        self._on_heart_appearance_changed()
-
-    def _sync_hr_appearance_to_renderer(self):
-        """把心率卡外观控件的当前值写回 renderer（不触发预览刷新）。"""
-        r = self.renderer
-        if r is None:
-            return
-        r.hr_card_bg_color = (self._hr_bg_color.red(),
-                              self._hr_bg_color.green(),
-                              self._hr_bg_color.blue())
-        r.hr_card_bg_alpha = float(self.spin_hr_bg_alpha.value())
-        r.hr_card_border_color = (self._hr_border_color.red(),
-                                  self._hr_border_color.green(),
-                                  self._hr_border_color.blue())
-        r.hr_card_border_alpha = float(self.spin_hr_border_alpha.value())
-        r.hr_card_radius = float(self.spin_hr_radius.value())
-        r.hr_pulse_scale = float(self.spin_hr_pulse_scale.value())
-        r.hr_pulse_width = float(self.spin_hr_pulse_width.value())
-        r.hr_pulse_alpha = float(self.spin_hr_pulse_alpha.value())
-        r.hr_heart_scale = float(self.spin_hr_heart_scale.value())
-        r.hr_label_size = float(self.spin_hr_label_size.value())
-        r.hr_value_size = float(self.spin_hr_value_size.value())
-        r.hr_unit_size = float(self.spin_hr_unit_size.value())
-        r.hr_label_color = (self._hr_label_color.red(),
-                            self._hr_label_color.green(),
-                            self._hr_label_color.blue())
-        r._hr_cache = None
-
-    def _on_heart_appearance_changed(self, *_):
-        """外观改动 → 写回 renderer、丢弃底图缓存并刷新预览（不重算心率）。"""
-        if self.renderer is None:
-            return
-        self._sync_hr_appearance_to_renderer()
-        if self.heart_item is not None:
+        if attr in ("start_color", "end_color"):
+            self._refresh_start_end_dots()
+        if attr in ("hr_card_bg_color", "hr_card_bg_alpha",
+                    "hr_card_border_color", "hr_card_border_alpha",
+                    "hr_card_radius", "hr_card_style") \
+                and self.heart_item is not None:
             self.heart_item.invalidate_base_cache()
-            self.heart_item.refresh_preview()
+        if attr in HS.HR_MODEL_KEYS and self.heart_item is not None:
+            self.heart_item.sync_layout()
+        self._refresh_style_items()
         self.scene.update()
         self._mark_dirty()
 
-    def _on_hr_preview_toggled(self, on: bool):
-        """心率卡预览播放开关：与坡度仪共用同一个循环计时器。"""
+    def _ensure_item(self, kind: str, attr_name: str, cls) -> None:
+        """按 renderer 的显示开关创建/移除对应的画布预览项。"""
+        r = self.renderer
+        on = {"map": r.show_map, "gauge": r.show_slope_gauge,
+              "elev": r.show_elev_profile, "ring": r.show_progress_ring,
+              "heart": r.show_heart_card}[kind]
+        item = getattr(self, attr_name)
+        if on and item is None:
+            item = cls(r)
+            self.scene.addItem(item)
+            setattr(self, attr_name, item)
+            if kind == "map":
+                item.refresh_preview(0)
+                _notify_main_scale(item, "map", item._s)
+            elif hasattr(item, "refresh_preview"):
+                item.refresh_preview()
+        elif not on and item is not None:
+            self.scene.removeItem(item)
+            setattr(self, attr_name, None)
+
+    def extra_options(self, page: str, layout) -> None:
+        """完整仪表盘专属的「画布预览播放」开关（仅预览，不进成片）。"""
+        if page == "gauge":
+            self.chk_gauge_preview = QCheckBox("画布预览播放（循环）")
+            self.chk_gauge_preview.setToolTip(
+                "让坡度仪按轨迹循环演示过渡效果（仅预览，不影响成片）")
+            self.chk_gauge_preview.toggled.connect(
+                self._on_gauge_preview_toggled)
+            layout.addWidget(self.chk_gauge_preview)
+        elif page == "heart":
+            self.chk_hr_preview = QCheckBox("画布预览播放（循环）")
+            self.chk_hr_preview.setToolTip(
+                "让心率卡按轨迹循环演示变化（仅预览，不影响成片）")
+            self.chk_hr_preview.toggled.connect(self._on_hr_preview_toggled)
+            layout.addWidget(self.chk_hr_preview)
+
+    def _on_preview_scaled(self, kind: str, value: float):
+        """画布组件被拖动/滚轮缩放后：把最新数值回填共享外观窗口。"""
+        self.appearance_dlg.refresh_from_renderer()
+
+    def _any_preview_on(self) -> bool:
+        for name in ("chk_gauge_preview", "chk_hr_preview"):
+            chk = getattr(self, name, None)
+            if chk is not None and chk.isChecked():
+                return True
+        return False
+
+    def _set_preview(self, on: bool) -> None:
+        """开/关画布循环预览：坡度仪、海拔图、进度环、心率卡共用。"""
         if not hasattr(self, "_preview_timer"):
             self._preview_timer = QTimer(self)
             self._preview_timer.setInterval(60)
@@ -4319,73 +3338,27 @@ class MainWindow(QMainWindow):
         if on and self.renderer is not None:
             self._preview_pos = 0.0
             self._preview_timer.start()
-        else:
-            if not self.chk_gauge_preview.isChecked():
-                self._preview_timer.stop()
-                if self.renderer is not None:
-                    self.renderer.preview_idx = -1.0
-            if self.gauge_item is not None:
-                self.gauge_item.update()
-            if self.elev_item is not None:
-                self.elev_item.refresh_preview()
-            if self.ring_item is not None:
-                self.ring_item.refresh_preview()
-            if self.heart_item is not None:
-                self.heart_item.refresh_preview()
-            self.scene.update()
-
-    def _on_gauge_style_changed(self, *_):
-        """坡度仪样式/大小/字号/透明度变化 → 同步 renderer + 刷新 GUI。"""
-        if self.renderer is None:
             return
-        r = self.renderer
-        r.gauge_style = self.combo_gauge_style.currentData() or "arc"
-        r.slope_gauge_size = float(self.spin_gauge_size.value())
-        r.gauge_label_size = float(self.spin_gauge_label_size.value())
-        r.gauge_value_size = float(self.spin_gauge_value_size.value())
-        r.gauge_value_dy = float(self.spin_gauge_value_dy.value())
-        r.gauge_label_dy = float(self.spin_gauge_label_dy.value())
-        r.gauge_fill_alpha_pct = float(self.spin_gauge_alpha.value())
-        r.gauge_brightness_pct = float(self.spin_gauge_brightness.value())
-        mapping = {"edge_top": "gauge_edge_top_color",
-                   "edge_bottom": "gauge_edge_bottom_color"}
-        for key, attr in mapping.items():
-            c = self._gauge_colors[key]
-            setattr(r, attr, (c.red(), c.green(), c.blue()))
+        if self._any_preview_on():
+            return
+        self._preview_timer.stop()
+        if self.renderer is not None:
+            self.renderer.preview_idx = -1.0
+        for item in (self.elev_item, self.ring_item, self.heart_item):
+            if item is not None:
+                item.refresh_preview()
         if self.gauge_item is not None:
-            fw, fh = gauge_footprint(r.gauge_style, r.slope_gauge_size)
-            self.gauge_item.prepareGeometryChange()
-            self.gauge_item.setRect(0, 0, fw, fh)
             self.gauge_item.update()
         self.scene.update()
-        self._mark_dirty()
+
+    def _on_hr_preview_toggled(self, on: bool):
+        self._set_preview(on)
 
     def _on_gauge_preview_toggled(self, on: bool):
-        """画布预览播放开关：定时循环推进轨迹索引，让坡度仪过渡效果可见。"""
-        if not hasattr(self, "_preview_timer"):
-            self._preview_timer = QTimer(self)
-            self._preview_timer.setInterval(60)
-            self._preview_timer.timeout.connect(self._on_preview_tick)
-        if on and self.renderer is not None:
-            self._preview_pos = 0.0
-            self._preview_timer.start()
-        else:
-            if not self.chk_hr_preview.isChecked():
-                self._preview_timer.stop()
-                if self.renderer is not None:
-                    self.renderer.preview_idx = -1.0
-            if self.gauge_item is not None:
-                self.gauge_item.update()
-            if self.elev_item is not None:
-                self.elev_item.refresh_preview()
-            if self.ring_item is not None:
-                self.ring_item.refresh_preview()
-            if self.heart_item is not None:
-                self.heart_item.refresh_preview()
-            self.scene.update()
+        self._set_preview(on)
 
     def _on_preview_tick(self):
-        """预览推进一帧：索引循环前进（约 5s 走完整段），刷新坡度仪 / 进度环 / 海拔标记。"""
+        """预览推进一帧：索引循环前进（约 5s 走完整段）。"""
         if self.renderer is None:
             return
         n = len(self.renderer.points)
@@ -4404,102 +3377,14 @@ class MainWindow(QMainWindow):
         if self.heart_item is not None:
             self.heart_item.refresh_preview()
 
-    def _on_pick_gauge_color(self, key: str):
-        """坡度仪颜色按钮：调色板选择 → 写回 renderer。"""
-        c = QColorDialog.getColor(self._gauge_colors[key], self, "选择颜色")
-        if c.isValid():
-            self._gauge_colors[key] = c
-            self._refresh_gauge_color_btns()
-            self._on_gauge_style_changed()
-
-    def _refresh_gauge_color_btns(self):
-        """颜色按钮背景 = 当前色（按钮即色块预览）。"""
-        for key, btn in self.btn_gauge_color.items():
-            c = self._gauge_colors[key]
-            txt = "#000" if (c.red() + c.green() + c.blue()) > 420 else "#fff"
-            btn.setStyleSheet(
-                f"background-color: {c.name()}; color: {txt};"
-                "border: 1px solid #666; padding: 3px 8px;")
-
-    def _on_map_zoom_changed(self):
-        """地图缩放级别变化 → 同步 renderer + 刷新首帧预览。"""
-        if self.renderer is not None:
-            self.renderer.map_zoom = self.spin_map_zoom.value()
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_shape_changed(self):
-        """地图形状（方形/圆形）变化 → 同步 renderer + 刷新预览。"""
-        if self.renderer is not None:
-            self.renderer.map_shape = ("circle"
-                                       if self.combo_map_shape.currentIndex() == 1
-                                       else "rect")
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-            self.scene.update()
-        self._mark_dirty()
-
-    def _on_map_style_changed(self):
-        """底图样式（标准/卫星）变化 → 同步 renderer + 刷新首帧预览。"""
-        if self.renderer is not None:
-            self.renderer.map_style = (self.combo_map_style.currentData()
-                                       or "standard")
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_traj_style_changed(self):
-        """地图上轨迹样式（高对比/经典）变化 → 同步 renderer + 刷新预览。"""
-        if self.renderer is not None:
-            self.renderer.map_traj_style = (self.combo_map_traj_style.currentData()
-                                            or "contrast")
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_text_changed(self):
-        """文字图例大小变化 → 同步 renderer + 刷新首帧预览。"""
-        if self.renderer is not None:
-            self.renderer.map_text_delta = self._map_text_deltas[
-                self.combo_map_text.currentIndex()]
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_orient_changed(self):
-        """朝向模式（正北朝上/运动方向朝上）变化 → 同步 renderer + 刷新预览。"""
-        if self.renderer is not None:
-            self.renderer.map_heading_up = (self.combo_map_orient.currentIndex() == 1)
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_arrow_changed(self):
-        """位置箭头大小变化 → 同步 renderer + 刷新首帧预览。"""
-        if self.renderer is not None:
-            self.renderer.map_arrow_size = self.spin_map_arrow.value()
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
-
-    def _on_map_traj_toggled(self, on: bool):
-        """地图上是否叠加轨迹 → 同步 renderer + 刷新首帧预览。"""
-        if self.renderer is not None:
-            self.renderer.map_show_trajectory = on
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self.spin_map_traj_ahead.setEnabled(on)
-        self._mark_dirty()
-
-    def _on_map_traj_ahead_changed(self):
-        """轨迹前视距离（米）→ 同步 renderer；0 表示显示完整轨迹。"""
-        if self.renderer is not None:
-            self.renderer.map_traj_ahead_m = float(
-                self.spin_map_traj_ahead.value())
-            if self.map_item is not None:
-                self.map_item.refresh_preview()
-        self._mark_dirty()
+    def _refresh_start_end_dots(self):
+        """按 renderer.start_color/end_color 刷新画布上的起终点圆点刷色。"""
+        if self.renderer is None or self.trajectory_item is None:
+            return
+        for item, which in getattr(self, "_start_end_dots", []):
+            item.setBrush(QBrush(QColor(
+                *(self.renderer.start_color if which == "start"
+                  else self.renderer.end_color))))
 
     def _open_node_editor(self):
         """打开关键节点编辑器对话框。"""
@@ -4510,6 +3395,7 @@ class MainWindow(QMainWindow):
         if dlg.exec_() == QDialog.Accepted:
             self.renderer.key_nodes = dlg.result_nodes()
             self._rebuild_node_items()
+            self.appearance_dlg.refresh_key_nodes()
             self.statusBar().showMessage(
                 f"已更新关键节点（共 {len(self.renderer.key_nodes)} 个）", 5000)
             self._mark_dirty()
@@ -4735,247 +3621,9 @@ class MainWindow(QMainWindow):
                 pass
             self.spin_width.blockSignals(False)
             self.spin_height.blockSignals(False)
-        # 轨迹粗细 / 节点字号
-        for spin, key, default in [(self.spin_line_width, "line_width", 16),
-                                   (self.spin_node_font, "node_font_size", 41)]:
-            spin.blockSignals(True)
-            spin.setValue(_num(s, key, default))
-            spin.blockSignals(False)
-        # 标注颜色
-        nc = s.get("node_color")
-        if nc and len(nc) >= 3:
-            try:
-                self._node_color = QColor(int(nc[0]), int(nc[1]), int(nc[2]))
-                self._refresh_node_color_btn()
-            except (TypeError, ValueError, IndexError):
-                pass
-        # 轨迹与起终点颜色（未走 / 已走 / 起点 / 终点）
-        for key, default in [("unvisited", (180, 100, 255)),
-                             ("visited", (255, 70, 70)),
-                             ("start", (100, 240, 120)),
-                             ("end", (240, 80, 80))]:
-            c = s.get(f"{key}_color")
-            if c and len(c) >= 3:
-                try:
-                    self._traj_colors[key] = QColor(int(c[0]), int(c[1]), int(c[2]))
-                except (TypeError, ValueError, IndexError):
-                    self._traj_colors[key] = QColor(*default)
-            else:
-                self._traj_colors[key] = QColor(*default)
-        self._refresh_traj_color_btns()
-        # 时长 / 帧率 / 分段帧率（分段帧率是独立的编辑网格设置）
-        self.spin_duration.blockSignals(True)
-        self.spin_fps.blockSignals(True)
-        self.spin_duration.setValue(_num(s, "duration", 20))
-        self.spin_fps.setValue(_num(s, "fps", 2))
-        self._seg_fps = max(1, int(_num(s, "seg_fps", 30)))
-        self._seg_traj_style = (s.get("seg_traj_style")
-                                if s.get("seg_traj_style") in
-                                [k for k, _ in _TRAJ_STYLES]
-                                else _TRAJ_STYLE_GLOBAL)
-        self.spin_duration.blockSignals(False)
-        self.spin_fps.blockSignals(False)
-        # 输出倍率（超采样）
-        _rsi = self.combo_render_scale.findData(int(_num(s, "render_scale", 1) or 1))
-        if _rsi >= 0:
-            self.combo_render_scale.setCurrentIndex(_rsi)
-        # 数据项勾选
-        saved_fields = s.get("panel_fields")
-        if saved_fields is not None:
-            saved_set = set(saved_fields)
-            for name, chk in self.panel_checks.items():
-                chk.blockSignals(True)
-                chk.setChecked(name in saved_set)
-                chk.blockSignals(False)
-        # 面板背景（宽度 / 外扩边距 / 不透明度 / 颜色）
-        self.spin_panel_bg_w.blockSignals(True)
-        self.spin_panel_bg_w.setValue(int(_num(s, "panel_bg_w", 320)))
-        self.spin_panel_bg_w.blockSignals(False)
-        self.spin_panel_bg_pad.blockSignals(True)
-        self.spin_panel_bg_pad.setValue(int(_num(s, "panel_bg_pad", 0)))
-        self.spin_panel_bg_pad.blockSignals(False)
-        self.spin_panel_bg_alpha.blockSignals(True)
-        self.spin_panel_bg_alpha.setValue(
-            int(_num(s, "panel_bg_alpha_pct", 45)))
-        self.spin_panel_bg_alpha.blockSignals(False)
-        bc = s.get("panel_bg_color")
-        if bc and len(bc) >= 3:
-            try:
-                self._panel_bg_color = QColor(int(bc[0]), int(bc[1]),
-                                              int(bc[2]))
-                self._refresh_panel_bg_btn()
-            except (TypeError, ValueError, IndexError):
-                pass
-        if self.renderer is not None:
-            self.renderer.panel_bg_w = float(_num(s, "panel_bg_w", 320))
-            self.renderer.panel_bg_pad = float(_num(s, "panel_bg_pad", 0))
-            self.renderer.panel_bg_alpha_pct = float(
-                _num(s, "panel_bg_alpha_pct", 45))
-            if bc and len(bc) >= 3:
-                self.renderer.panel_bg_color = (
-                    self._panel_bg_color.red(), self._panel_bg_color.green(),
-                    self._panel_bg_color.blue())
-        # 动态坡度仪控件
-        self.chk_slope_gauge.blockSignals(True)
-        self.chk_slope_gauge.setChecked(bool(s.get("show_slope_gauge", True)))
-        self.chk_slope_gauge.blockSignals(False)
-        self.spin_gauge_size.blockSignals(True)
-        self.spin_gauge_size.setValue(_num(s, "slope_gauge_size", 140))
-        self.spin_gauge_size.blockSignals(False)
-        self.spin_gauge_label_size.blockSignals(True)
-        self.spin_gauge_label_size.setValue(_num(s, "gauge_label_size", 20))
-        self.spin_gauge_label_size.blockSignals(False)
-        self.spin_gauge_value_size.blockSignals(True)
-        self.spin_gauge_value_size.setValue(_num(s, "gauge_value_size", 24))
-        self.spin_gauge_value_size.blockSignals(False)
-        self.spin_gauge_value_dy.blockSignals(True)
-        self.spin_gauge_value_dy.setValue(_num(s, "gauge_value_dy", 0))
-        self.spin_gauge_value_dy.blockSignals(False)
-        self.spin_gauge_label_dy.blockSignals(True)
-        self.spin_gauge_label_dy.setValue(_num(s, "gauge_label_dy", 0))
-        self.spin_gauge_label_dy.blockSignals(False)
-        self.spin_gauge_alpha.blockSignals(True)
-        self.spin_gauge_alpha.setValue(_num(s, "gauge_fill_alpha_pct", 85))
-        self.spin_gauge_alpha.blockSignals(False)
-        self.spin_gauge_brightness.blockSignals(True)
-        self.spin_gauge_brightness.setValue(_num(s, "gauge_brightness_pct", 82))
-        self.spin_gauge_brightness.blockSignals(False)
-        # 仪表样式（arc 半圆弧 / card HUD卡片；旧工程无此键 → 默认半圆弧）
-        self.combo_gauge_style.blockSignals(True)
-        _gsi = self.combo_gauge_style.findData(str(s.get("gauge_style", "arc")))
-        self.combo_gauge_style.setCurrentIndex(_gsi if _gsi >= 0 else 0)
-        self.combo_gauge_style.blockSignals(False)
-        # 色阶两端色（暖端/冷端）
-        for _gk in ("edge_top", "edge_bottom"):
-            _gv = s.get(f"gauge_{_gk}_color")
-            if _gv and len(_gv) >= 3:
-                try:
-                    self._gauge_colors[_gk] = QColor(int(_gv[0]), int(_gv[1]),
-                                                     int(_gv[2]))
-                except (TypeError, ValueError):
-                    pass
-        # 旧工程色阶两端色（橙/白）自动迁移为新的暖端/冷端默认色
-        if (self._gauge_colors["edge_top"] == QColor(255, 170, 40)
-                and self._gauge_colors["edge_bottom"] == QColor(255, 255, 255)):
-            self._gauge_colors["edge_top"] = QColor(*GAUGE_WARM_DEFAULT)
-            self._gauge_colors["edge_bottom"] = QColor(*GAUGE_COLD_DEFAULT)
-        self._refresh_gauge_color_btns()
-        if self.renderer is not None:
-            self.renderer.gauge_fill_alpha_pct = float(self.spin_gauge_alpha.value())
-            self.renderer.gauge_brightness_pct = float(
-                self.spin_gauge_brightness.value())
-        # 海拔一览图控件
-        self.chk_elev_profile.blockSignals(True)
-        self.chk_elev_profile.setChecked(
-            bool(s.get("show_elev_profile", True)))
-        self.chk_elev_profile.blockSignals(False)
-        self.spin_elev_w.blockSignals(True)
-        self.spin_elev_w.setValue(int(_num(s, "elev_profile_w", 360)))
-        self.spin_elev_w.blockSignals(False)
-        self.spin_elev_h.blockSignals(True)
-        self.spin_elev_h.setValue(int(_num(s, "elev_profile_h", 190)))
-        self.spin_elev_h.blockSignals(False)
-        for _key, sp in self._elev_scale_spins.items():
-            sp.blockSignals(True)
-            sp.setValue(int(round(_num(s, _key, 1.0) * 100)))
-            sp.blockSignals(False)
-        if self.renderer is not None:
-            self.renderer.show_elev_profile = self.chk_elev_profile.isChecked()
-            self.renderer.elev_profile_w = float(self.spin_elev_w.value())
-            self.renderer.elev_profile_h = float(self.spin_elev_h.value())
-            for _key, sp in self._elev_scale_spins.items():
-                setattr(self.renderer, _key, sp.value() / 100.0)
-        # 进度环控件
-        self.chk_progress_ring.blockSignals(True)
-        self.chk_progress_ring.setChecked(
-            bool(s.get("show_progress_ring", True)))
-        self.chk_progress_ring.blockSignals(False)
-        self.combo_ring_style.blockSignals(True)
-        self.combo_ring_style.setCurrentIndex(
-            1 if s.get("progress_ring_style", "circle") == "capsule" else 0)
-        self.combo_ring_style.blockSignals(False)
-        self.spin_ring_size.blockSignals(True)
-        self.spin_ring_size.setValue(_num(s, "progress_ring_size", 140))
-        self.spin_ring_size.blockSignals(False)
-        _rc = s.get("ring_progress_color")
-        if _rc and len(_rc) >= 3:
-            try:
-                self._ring_color = QColor(int(_rc[0]), int(_rc[1]), int(_rc[2]))
-            except (TypeError, ValueError, IndexError):
-                self._ring_color = QColor(*RING_PROGRESS_DEFAULT)
-        else:
-            self._ring_color = QColor(*RING_PROGRESS_DEFAULT)
-        self._refresh_ring_color_btn()
-        if self.renderer is not None:
-            self.renderer.show_progress_ring = self.chk_progress_ring.isChecked()
-            self.renderer.progress_ring_style = \
-                self.combo_ring_style.currentData() or "circle"
-            self.renderer.progress_ring_size = float(self.spin_ring_size.value())
-            self.renderer.ring_progress_color = (
-                self._ring_color.red(), self._ring_color.green(),
-                self._ring_color.blue())
-        # 心率卡控件（显示开关 / 样式 / 尺寸 / 人体参数）
-        self.chk_heart_card.blockSignals(True)
-        self.chk_heart_card.setChecked(bool(s.get("show_heart_card", True)))
-        self.chk_heart_card.blockSignals(False)
-        self.combo_hr_style.blockSignals(True)
-        self.combo_hr_style.setCurrentIndex(max(
-            0, self.combo_hr_style.findData(s.get("hr_card_style", "pulse"))))
-        self.combo_hr_style.blockSignals(False)
-        for _sp, _key, _default in (
-                (self.spin_hr_w, "hr_card_w", 300),
-                (self.spin_hr_h, "hr_card_h", 170),
-                (self.spin_hr_age, "hr_age", 35),
-                (self.spin_hr_rest, "hr_rest", 62),
-                (self.spin_hr_vo2max, "hr_vo2max", 42),
-                (self.spin_hr_tau_up, "hr_tau_up", 40),
-                (self.spin_hr_tau_down, "hr_tau_down", 100)):
-            _sp.blockSignals(True)
-            _sp.setValue(_num(s, _key, _default))
-            _sp.blockSignals(False)
-        self.spin_hr_alt.blockSignals(True)
-        self.spin_hr_alt.setValue(
-            int(round(_num(s, "hr_alt_k", 0.0) * 100)))
-        self.spin_hr_alt.blockSignals(False)
-        # 心率卡外观（颜色 / 透明度 / 脉冲圈 / 字号）
-        for _key, _attr, _default in (
-                ("hr_card_bg_color", "_hr_bg_color", (14, 18, 26)),
-                ("hr_card_border_color", "_hr_border_color", (255, 255, 255)),
-                ("hr_label_color", "_hr_label_color", (147, 160, 180))):
-            _cv = s.get(_key) or _default
-            try:
-                _qcolor = QColor(int(_cv[0]), int(_cv[1]), int(_cv[2]))
-            except (TypeError, ValueError, IndexError):
-                _qcolor = QColor(*_default)
-            setattr(self, _attr, _qcolor)
-        self._refresh_hr_color_btns()
-        for _sp, _key, _default in (
-                (self.spin_hr_bg_alpha, "hr_card_bg_alpha", 87),
-                (self.spin_hr_border_alpha, "hr_card_border_alpha", 16),
-                (self.spin_hr_radius, "hr_card_radius", 13),
-                (self.spin_hr_pulse_scale, "hr_pulse_scale", 100),
-                (self.spin_hr_pulse_alpha, "hr_pulse_alpha", 63),
-                (self.spin_hr_heart_scale, "hr_heart_scale", 100),
-                (self.spin_hr_label_size, "hr_label_size", 10),
-                (self.spin_hr_value_size, "hr_value_size", 28),
-                (self.spin_hr_pulse_width, "hr_pulse_width", 1.8),
-                (self.spin_hr_unit_size, "hr_unit_size", 9.5)):
-            _sp.blockSignals(True)
-            _sp.setValue(_num(s, _key, _default))
-            _sp.blockSignals(False)
-        if self.renderer is not None:
-            self.renderer.show_heart_card = self.chk_heart_card.isChecked()
-            self.renderer.hr_card_style = self.combo_hr_style.currentData() or "pulse"
-            self.renderer.hr_card_w = float(self.spin_hr_w.value())
-            self.renderer.hr_card_h = float(self.spin_hr_h.value())
-            self.renderer.hr_age = float(self.spin_hr_age.value())
-            self.renderer.hr_rest = float(self.spin_hr_rest.value())
-            self.renderer.hr_vo2max = float(self.spin_hr_vo2max.value())
-            self.renderer.hr_tau_up = float(self.spin_hr_tau_up.value())
-            self.renderer.hr_tau_down = float(self.spin_hr_tau_down.value())
-            self.renderer.hr_alt_k = self.spin_hr_alt.value() / 100.0
-            self.renderer.hr_recompute()
-            self._sync_hr_appearance_to_renderer()
+        # 外观与仪表：统一交给共享窗口套到 renderer（轨迹/数据项/地图等）
+        self.appearance_dlg.apply_project(s)
+        self._refresh_style_items()
         # 关键节点（无文本框，仅写回 renderer）
         nodes = s.get("key_nodes")
         if nodes is not None and self.renderer is not None:
@@ -4984,47 +3632,6 @@ class MainWindow(QMainWindow):
                     (str(a), float(b), float(c)) for a, b, c in nodes]
             except (TypeError, ValueError):
                 self.renderer.key_nodes = []
-        # 地图导航控件
-        self.chk_map.blockSignals(True)
-        self.chk_map.setChecked(bool(s.get("show_map", False)))
-        self.chk_map.blockSignals(False)
-        self.spin_map_zoom.blockSignals(True)
-        self.spin_map_zoom.setValue(_num(s, "map_zoom", 15))
-        self.spin_map_zoom.blockSignals(False)
-        self.combo_map_shape.blockSignals(True)
-        self.combo_map_shape.setCurrentIndex(
-            1 if s.get("map_shape", "rect") == "circle" else 0)
-        self.combo_map_shape.blockSignals(False)
-        self.combo_map_style.blockSignals(True)
-        self.combo_map_style.setCurrentIndex(
-            1 if s.get("map_style", "standard") == "satellite" else 0)
-        self.combo_map_style.blockSignals(False)
-        self.combo_map_traj_style.blockSignals(True)
-        self.combo_map_traj_style.setCurrentIndex(
-            0 if s.get("map_traj_style", "contrast") == "contrast" else 1)
-        self.combo_map_traj_style.blockSignals(False)
-        self.combo_map_orient.blockSignals(True)
-        self.combo_map_orient.setCurrentIndex(
-            1 if s.get("map_heading_up", False) else 0)
-        self.combo_map_orient.blockSignals(False)
-        self.combo_map_text.blockSignals(True)
-        try:
-            self.combo_map_text.setCurrentIndex(
-                self._map_text_deltas.index(int(s.get("map_text_delta", 0))))
-        except ValueError:
-            self.combo_map_text.setCurrentIndex(1)
-        self.combo_map_text.blockSignals(False)
-        self.spin_map_arrow.blockSignals(True)
-        self.spin_map_arrow.setValue(_num(s, "map_arrow_size", 14))
-        self.spin_map_arrow.blockSignals(False)
-        self.chk_map_traj.blockSignals(True)
-        self.chk_map_traj.setChecked(bool(s.get("map_show_trajectory", False)))
-        self.chk_map_traj.blockSignals(False)
-        self.spin_map_traj_ahead.blockSignals(True)
-        self.spin_map_traj_ahead.setValue(
-            int(_num(s, "map_traj_ahead_m", 0)))
-        self.spin_map_traj_ahead.blockSignals(False)
-        self.spin_map_traj_ahead.setEnabled(self.chk_map_traj.isChecked())
         # 生成方式（整段/分段）
         use_seg = bool(s.get("use_segments", False))
         self.rb_uniform.blockSignals(True)
@@ -5043,12 +3650,14 @@ class MainWindow(QMainWindow):
             off = te.get("offset") or [0, 0]
             self.trajectory_item.setPos(float(off[0]), float(off[1]))
             self.trajectory_item.setScale(float(te.get("scale", 1.0)))
+            self.renderer.trajectory_scale = float(te.get("scale", 1.0))
             self.trajectory_item._sync()
         pn = s.get("panel")
         if pn and self.panel_item is not None:
             pos = pn.get("pos") or [30, 30]
             self.panel_item.setPos(float(pos[0]), float(pos[1]))
             self.panel_item._s = float(pn.get("scale", 1.0))
+            self.renderer.panel_scale = self.panel_item._s
             self.panel_item._apply_scale()
             self.panel_item._sync()
         mp = s.get("map")
@@ -5056,6 +3665,7 @@ class MainWindow(QMainWindow):
             pos = mp.get("pos") or [0, 0]
             self.map_item.setPos(float(pos[0]), float(pos[1]))
             self.map_item._s = float(mp.get("scale", 1.0))
+            self.renderer.map_scale = self.map_item._s
             size = self.renderer.map_size * self.map_item._s
             self.map_item.setRect(0, 0, size, size)
             self.map_item._sync()
@@ -5140,6 +3750,7 @@ class MainWindow(QMainWindow):
             self.rb_uniform.blockSignals(False)
             self.rb_segments.blockSignals(False)
         self._apply_segments_to_ui()
+        self.appearance_dlg.refresh_from_renderer()
         self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
 
     def _refresh_style_items(self):
@@ -5247,86 +3858,8 @@ class MainWindow(QMainWindow):
         self.current_kml_path = path
         w, h = self._cw, self._ch
         self.renderer = Renderer(path, width=w, height=h)
-        # 保留用户已设置的轨迹粗细 / 节点字号 / 数据项勾选 / 标注颜色
-        self.renderer.trajectory_width = self.spin_line_width.value()
-        self.renderer.node_font_size = self.spin_node_font.value()
-        self.renderer.panel_fields = self._checked_fields()
-        c = self._node_color
-        self.renderer.node_color = (c.red(), c.green(), c.blue())
-        # 轨迹与起终点颜色
-        for key, attr in [("unvisited", "unvisited_color"),
-                          ("visited", "visited_color"),
-                          ("start", "start_color"),
-                          ("end", "end_color")]:
-            _tc = self._traj_colors[key]
-            setattr(self.renderer, attr, (_tc.red(), _tc.green(), _tc.blue()))
-        # 数据面板背景（宽度/外扩边距/颜色/不透明度，从 GUI 控件同步）
-        self.renderer.panel_bg_w = float(self.spin_panel_bg_w.value())
-        self.renderer.panel_bg_pad = float(self.spin_panel_bg_pad.value())
-        self.renderer.panel_bg_alpha_pct = float(self.spin_panel_bg_alpha.value())
-        _pbc = self._panel_bg_color
-        self.renderer.panel_bg_color = (_pbc.red(), _pbc.green(), _pbc.blue())
-        # 地图导航设置（从 GUI 控件同步，确保 _load_kml 内能正确创建 map_item）
-        self.renderer.show_map = self.chk_map.isChecked()
-        self.renderer.map_zoom = self.spin_map_zoom.value()
-        self.renderer.map_shape = ("circle"
-                                   if self.combo_map_shape.currentIndex() == 1
-                                   else "rect")
-        self.renderer.map_style = (self.combo_map_style.currentData()
-                                   or "standard")
-        self.renderer.map_traj_style = (self.combo_map_traj_style.currentData()
-                                        or "contrast")
-        self.renderer.map_text_delta = self._map_text_deltas[
-            self.combo_map_text.currentIndex()]
-        self.renderer.map_arrow_size = self.spin_map_arrow.value()
-        self.renderer.map_heading_up = (self.combo_map_orient.currentIndex() == 1)
-        self.renderer.map_show_trajectory = self.chk_map_traj.isChecked()
-        self.renderer.map_traj_ahead_m = float(
-            self.spin_map_traj_ahead.value())
-        # 动态坡度仪设置（从 GUI 控件同步）
-        self.renderer.show_slope_gauge = self.chk_slope_gauge.isChecked()
-        self.renderer.slope_gauge_size = float(self.spin_gauge_size.value())
-        self.renderer.gauge_label_size = float(self.spin_gauge_label_size.value())
-        self.renderer.gauge_value_size = float(self.spin_gauge_value_size.value())
-        self.renderer.gauge_value_dy = float(self.spin_gauge_value_dy.value())
-        self.renderer.gauge_label_dy = float(self.spin_gauge_label_dy.value())
-        self.renderer.gauge_fill_alpha_pct = float(self.spin_gauge_alpha.value())
-        self.renderer.gauge_brightness_pct = float(
-            self.spin_gauge_brightness.value())
-        self.renderer.gauge_style = (self.combo_gauge_style.currentData()
-                                     or "arc")
-        _gmap = {"edge_top": "gauge_edge_top_color",
-                 "edge_bottom": "gauge_edge_bottom_color"}
-        for _gk, _ga in _gmap.items():
-            _gc = self._gauge_colors[_gk]
-            setattr(self.renderer, _ga, (_gc.red(), _gc.green(), _gc.blue()))
-        # 海拔一览图设置（从 GUI 控件同步）
-        self.renderer.show_elev_profile = self.chk_elev_profile.isChecked()
-        self.renderer.elev_profile_w = float(self.spin_elev_w.value())
-        self.renderer.elev_profile_h = float(self.spin_elev_h.value())
-        for _key, sp in self._elev_scale_spins.items():
-            setattr(self.renderer, _key, sp.value() / 100.0)
-        # 进度环设置（从 GUI 控件同步）
-        self.renderer.show_progress_ring = self.chk_progress_ring.isChecked()
-        self.renderer.progress_ring_style = \
-            self.combo_ring_style.currentData() or "circle"
-        self.renderer.progress_ring_size = float(self.spin_ring_size.value())
-        _rc = self._ring_color
-        self.renderer.ring_progress_color = (_rc.red(), _rc.green(),
-                                             _rc.blue())
-        # 心率卡设置（从 GUI 控件同步，心率依赖速度/坡度需重算）
-        self.renderer.show_heart_card = self.chk_heart_card.isChecked()
-        self.renderer.hr_card_style = self.combo_hr_style.currentData() or "pulse"
-        self.renderer.hr_card_w = float(self.spin_hr_w.value())
-        self.renderer.hr_card_h = float(self.spin_hr_h.value())
-        self.renderer.hr_age = float(self.spin_hr_age.value())
-        self.renderer.hr_rest = float(self.spin_hr_rest.value())
-        self.renderer.hr_vo2max = float(self.spin_hr_vo2max.value())
-        self.renderer.hr_tau_up = float(self.spin_hr_tau_up.value())
-        self.renderer.hr_tau_down = float(self.spin_hr_tau_down.value())
-        self.renderer.hr_alt_k = self.spin_hr_alt.value() / 100.0
-        self.renderer.hr_recompute()
-        self._sync_hr_appearance_to_renderer()
+        # 外观与仪表：把共享窗口当前值整份套到新渲染器（含地图/尺寸）
+        self.appearance_dlg.apply_values_to(self.renderer)
         self.renderer.preview_idx = -1.0
         # 分段生成模式（从 GUI 单选按钮同步）
         self.renderer.use_segments = self.rb_segments.isChecked()
@@ -5609,28 +4142,28 @@ class MainWindow(QMainWindow):
             "kml_path": (str(self.current_kml_path)
                          if self.current_kml_path else None),
             "canvas": [self._cw, self._ch],
-            "line_width": self.spin_line_width.value(),
-            "node_font_size": self.spin_node_font.value(),
-            "node_color": [self._node_color.red(), self._node_color.green(),
-                           self._node_color.blue()],
-            "unvisited_color": [self._traj_colors["unvisited"].red(),
-                                self._traj_colors["unvisited"].green(),
-                                self._traj_colors["unvisited"].blue()],
-            "visited_color": [self._traj_colors["visited"].red(),
-                              self._traj_colors["visited"].green(),
-                              self._traj_colors["visited"].blue()],
-            "start_color": [self._traj_colors["start"].red(),
-                            self._traj_colors["start"].green(),
-                            self._traj_colors["start"].blue()],
-            "end_color": [self._traj_colors["end"].red(),
-                          self._traj_colors["end"].green(),
-                          self._traj_colors["end"].blue()],
+            "line_width": (self.renderer.trajectory_width
+                           if self.renderer else 16),
+            "node_font_size": (self.renderer.node_font_size
+                               if self.renderer else 41),
+            "node_color": (list(self.renderer.node_color)
+                           if self.renderer else [255, 200, 60]),
+            "unvisited_color": (list(self.renderer.unvisited_color)
+                                if self.renderer else [180, 100, 255]),
+            "visited_color": (list(self.renderer.visited_color)
+                              if self.renderer else [255, 70, 70]),
+            "start_color": (list(self.renderer.start_color)
+                            if self.renderer else [100, 240, 120]),
+            "end_color": (list(self.renderer.end_color)
+                          if self.renderer else [240, 80, 80]),
             "duration": self.spin_duration.value(),
             "fps": self.spin_fps.value(),
             "seg_fps": self._seg_fps,
             "seg_traj_style": self._seg_traj_style,
             "render_scale": (self.combo_render_scale.currentData() or 1),
-            "panel_fields": self._checked_fields(),
+            "panel_fields": (list(self.renderer.panel_fields)
+                             if self.renderer
+                             else list(HS.PANEL_FIELD_NAMES)),
             "panel_bg_w": (self.renderer.panel_bg_w
                            if self.renderer else 320.0),
             "panel_bg_pad": (self.renderer.panel_bg_pad
