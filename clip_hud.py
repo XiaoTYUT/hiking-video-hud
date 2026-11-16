@@ -188,13 +188,15 @@ class TrackClock:
 
 # ─────────────────────── 现有仪表盘复用 ───────────────────────
 
-def clip_range_note(clip: ClipInfo, clock: TrackClock) -> str:
+def clip_range_note(clip: ClipInfo, clock: TrackClock,
+                    shift_s: float = 0.0) -> str:
     """片段相对轨迹时间范围的说明；空串表示完全落在范围内。
 
     越界片段不会报错：frame() 会把时间夹到端点，整段或边界外部分
     冻结在起点 / 终点数据（里程、海拔、耗时、轨迹位置、进度一致冻结）。
+    shift_s 为设备时钟校准值（秒），与渲染时使用同一个偏移。
     """
-    start = (clip.start - clock.begin).total_seconds()
+    start = (clip.start - clock.begin).total_seconds() + shift_s
     end = start + clip.duration
     if end <= 0:
         return "早于轨迹起点：整段按起点数据冻结"
@@ -330,11 +332,13 @@ _WORKER: dict = {}
 
 
 def _init_worker(kml_path: str, start_iso: str, width: int, height: int,
-                 frames_dir: str, style_path: str, layout: dict | None) -> None:
+                 frames_dir: str, style_path: str, layout: dict | None,
+                 shift_s: float = 0.0) -> None:
     hud = DashboardHud(Path(kml_path), width, height,
                        Path(style_path) if style_path else None, layout)
     _WORKER["hud"] = hud
-    _WORKER["offset"] = (datetime.fromisoformat(start_iso) - hud.clock.begin).total_seconds()
+    _WORKER["offset"] = ((datetime.fromisoformat(start_iso)
+                          - hud.clock.begin).total_seconds() + shift_s)
     _WORKER["dir"] = Path(frames_dir)
 
 
@@ -347,9 +351,13 @@ def _render_one(task: Tuple[int, int]) -> int:
 
 def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
                   fps: int, width: int, height: int, jobs: int,
-                  style_path: Path | None, layout: dict | None = None) -> int:
-    """把整段视频的 HUD 逐帧渲染成透明 PNG，返回帧数。"""
-    offset = (clip.start - clock.begin).total_seconds()
+                  style_path: Path | None, layout: dict | None = None,
+                  shift_s: float = 0.0) -> int:
+    """把整段视频的 HUD 逐帧渲染成透明 PNG，返回帧数。
+
+    shift_s：录像设备时钟校准值（秒），正数表示整体向后（更晚）平移。
+    """
+    offset = (clip.start - clock.begin).total_seconds() + shift_s
     total = max(1, int(round(clip.duration * fps)))
     frames_dir.mkdir(parents=True, exist_ok=True)
 
@@ -359,7 +367,7 @@ def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
             max_workers=jobs, initializer=_init_worker,
             initargs=(str(clock.kml_path), clip.start.isoformat(), width, height,
                       str(frames_dir), str(style_path) if style_path else "",
-                      layout),
+                      layout, shift_s),
         ) as ex:
             for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
                             chunksize=8):
@@ -376,12 +384,13 @@ def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
 def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
                 fps: int, width: int, height: int, jobs: int,
                 style_path: Path | None,
-                layout: dict | None = None) -> Path:
+                layout: dict | None = None,
+                shift_s: float = 0.0) -> Path:
     """输出透明背景的 PNG alpha MOV 叠加层。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
         render_frames(clip, clock, frames_dir, fps, width, height, jobs,
-                      style_path, layout)
+                      style_path, layout, shift_s)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
             [_ffmpeg(), "-y", "-framerate", str(fps),
@@ -397,12 +406,12 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
               fps: int, width: int, height: int, jobs: int,
               style_path: Path | None, layout: dict | None = None,
               fit: str = "crop", crop_x: float = 0.5,
-              rotate: int = 0) -> Path:
+              rotate: int = 0, shift_s: float = 0.0) -> Path:
     """把 HUD 直接烧录进原片，输出带声音的完整新视频（H.264/AAC）。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
         render_frames(clip, clock, frames_dir, fps, width, height, jobs,
-                      style_path, layout)
+                      style_path, layout, shift_s)
 
         # 画面适配：裁切（默认居中）或完整画面 + 模糊底
         base = (f"[0:v]{fit_chain(width, height, fit, crop_x, rotate)}[b];"
@@ -428,11 +437,11 @@ def export_previews(clip: ClipInfo, clock: TrackClock, out_dir: Path,
                     width: int, height: int, style_path: Path | None,
                     count: int = 3, layout: dict | None = None,
                     fit: str = "crop", crop_x: float = 0.5,
-                    rotate: int = 0) -> List[Path]:
+                    rotate: int = 0, shift_s: float = 0.0) -> List[Path]:
     """把仪表盘叠到原视频真实画面上，导出 JPG 预览。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     hud = DashboardHud(clock.kml_path, width, height, style_path, layout)
-    offset = (clip.start - clock.begin).total_seconds()
+    offset = (clip.start - clock.begin).total_seconds() + shift_s
     vf = fit_chain(width, height, fit, crop_x, rotate)
     paths: List[Path] = []
     for i in range(count):
@@ -483,6 +492,8 @@ def main() -> None:
     ap.add_argument("--rotate", type=int, default=None,
                     choices=[0, 90, 180, 270],
                     help="画面旋转角度；默认 9:16 转 90°（竖拍横存素材），16:9 不转")
+    ap.add_argument("--shift", type=float, default=0.0,
+                    help="设备时钟校准（秒）：正数整体向后平移，负数向前平移")
     ap.add_argument("--jobs", type=int, default=0,
                     help="并行渲染进程数，默认 CPU 核数一半（最多 8）")
     ap.add_argument("--skip-existing", action="store_true", help="跳过已生成的输出")
@@ -518,6 +529,8 @@ def main() -> None:
           f"  旋转 {rotate}°  适配 {args.fit}")
     print(f"  仪表盘样式: {style_path if style_path else 'Renderer 默认'}"
           f"{' + 9:16 布局' if layout else ''}")
+    if args.shift:
+        print(f"  时钟校准: {args.shift:+.1f} 秒")
 
     clips = scan_clips(folder)
     if args.only:
@@ -530,9 +543,10 @@ def main() -> None:
     failures: List[Tuple[str, str]] = []
     for clip in clips:
         end = clip.start + timedelta(seconds=clip.duration)
-        note = clip_range_note(clip, clock)
+        note = clip_range_note(clip, clock, args.shift)
         if args.list:
-            mid = (clip.start - clock.begin).total_seconds() + clip.duration / 2
+            mid = ((clip.start - clock.begin).total_seconds() + args.shift
+                   + clip.duration / 2)
             _, dist_m, elev = clock.sample(mid)
             print(f"{clip.path.name:14s} {clip.start:%H:%M:%S}  {clip.duration:6.1f}s  "
                   f"{dist_m / 1000:5.2f} km  {elev:6.0f} m"
@@ -550,7 +564,7 @@ def main() -> None:
                                      height, style_path,
                                      count=args.preview_count, layout=layout,
                                      fit=args.fit, crop_x=args.crop_x,
-                                     rotate=rotate):
+                                     rotate=rotate, shift_s=args.shift):
                 print(f"  预览: {p}")
             continue
         if args.skip_existing and out.exists() and out.stat().st_size > 0:
@@ -561,10 +575,10 @@ def main() -> None:
             if args.bake:
                 out = renderer_fn(clip, clock, out, args.fps, width, height,
                                   jobs, style_path, layout, args.fit,
-                                  args.crop_x, rotate)
+                                  args.crop_x, rotate, args.shift)
             else:
                 out = renderer_fn(clip, clock, out, args.fps, width, height,
-                                  jobs, style_path, layout)
+                                  jobs, style_path, layout, args.shift)
         except Exception as exc:  # 单段失败不影响其余片段
             failures.append((clip.path.name, str(exc)))
             print(f"  ！渲染失败: {exc}")
@@ -572,7 +586,8 @@ def main() -> None:
         print(f"  → {out}  ({out.stat().st_size / 1024 / 1024:.1f} MB)")
         if preview_dir:
             for p in export_previews(clip, clock, preview_dir, width,
-                                     height, style_path, layout=layout):
+                                     height, style_path, layout=layout,
+                                     shift_s=args.shift):
                 print(f"  预览: {p}")
 
     if failures:

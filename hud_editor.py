@@ -255,12 +255,13 @@ class BakeWorker(QThread):
 
     def __init__(self, folder: Path, clips, ratio: str, layout: dict,
                  fit: str = "crop", crop_x: float = 0.5,
-                 rotate: int = 90):
+                 rotate: int = 90, shift_s: float = 0.0):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
         self.fit, self.crop_x = fit, crop_x
         self.rotate = rotate
+        self.shift_s = shift_s
 
     def run(self):
         ok = fail = 0
@@ -270,13 +271,14 @@ class BakeWorker(QThread):
         out_dir = self.folder / "_hud"
         for clip in self.clips:
             try:
-                note = C.clip_range_note(clip, clock)
+                note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
                     self.log.emit(f"{clip.path.name}：{note}")
                 self.log.emit(f"开始 {clip.path.name} …")
                 out = out_dir / f"{clip.path.stem}_hud_{self.ratio.replace(':', 'x')}.mp4"
                 C.bake_clip(clip, clock, out, 30, width, height, 8, None,
-                            self.layout, self.fit, self.crop_x, self.rotate)
+                            self.layout, self.fit, self.crop_x, self.rotate,
+                            self.shift_s)
                 ok += 1
                 self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
             except Exception as exc:  # 单段失败不中断
@@ -399,6 +401,35 @@ class HudEditor(QMainWindow):
         crop_row.addWidget(self.sld_crop, 1)
         rv.addLayout(crop_row)
 
+        # 时钟校准：设备时间不准时，把所有片段相对 KML 起点整体平移
+        cal_row = QHBoxLayout()
+        cal_row.addWidget(QLabel("时钟校准"))
+        self.cmb_shift_dir = QComboBox()
+        self.cmb_shift_dir.addItems(["向后 +", "向前 −"])
+        self.cmb_shift_dir.currentIndexChanged.connect(self._switch_shift)
+        cal_row.addWidget(self.cmb_shift_dir)
+        self.lbl_shift = QLabel("0.0 秒")
+        cal_row.addWidget(self.lbl_shift)
+        cal_row.addStretch(1)
+        rv.addLayout(cal_row)
+
+        cal_grid = QGridLayout()
+        cal_grid.setHorizontalSpacing(4)
+        self.spin_shift: dict[str, QDoubleSpinBox] = {}
+        for col, (key, label, hi, step, dec) in enumerate((
+                ("d", "天", 36500, 1, 0), ("h", "时", 23, 1, 0),
+                ("m", "分", 59, 1, 0), ("s", "秒", 59, 0.1, 1))):
+            cal_grid.addWidget(QLabel(label), 0, col)
+            sp = QDoubleSpinBox()
+            sp.setRange(0, hi)
+            sp.setDecimals(dec)
+            sp.setSingleStep(step)
+            sp.setFixedWidth(62 if key == "d" else 50)
+            sp.valueChanged.connect(self._switch_shift)
+            self.spin_shift[key] = sp
+            cal_grid.addWidget(sp, 1, col)
+        rv.addLayout(cal_grid)
+
         title = QLabel("外观与仪表配置")
         title.setStyleSheet("font-weight:600;padding:2px 4px")
         rv.addWidget(title)
@@ -437,6 +468,7 @@ class HudEditor(QMainWindow):
             "fit": self.fit,
             "crop_x": self.crop_x,
             "rotate": self.rotate,
+            "sync_shift": self.shift_s(),
             "checked": checked,
             "current": current,
             "layouts": self.layouts,
@@ -473,6 +505,7 @@ class HudEditor(QMainWindow):
         self.sld_crop.setValue(int(self.crop_x * 100))
         self.sld_crop.blockSignals(False)
         self.sld_crop.setEnabled(self.fit == "crop")
+        self._set_shift(float(data.get("sync_shift", 0.0)))
 
         if data.get("folder"):
             self.load_folder(folder)
@@ -509,6 +542,7 @@ class HudEditor(QMainWindow):
         self.sld_crop.blockSignals(True)
         self.sld_crop.setValue(50)
         self.sld_crop.blockSignals(False)
+        self._set_shift(0.0)
         self.lbl_kml.setText("未选择")
         self.project_path = None
         self._update_title()
@@ -602,6 +636,7 @@ class HudEditor(QMainWindow):
         d = QFileDialog.getExistingDirectory(self, "选择素材目录")
         if d:
             self.project_path = None    # 换素材目录视为新工程，避免覆盖旧工程
+            self._set_shift(0.0)        # 新拍摄任务，时钟偏差重新校准
             self.load_folder(Path(d))
             self._update_title()
 
@@ -664,7 +699,8 @@ class HudEditor(QMainWindow):
         if not self.hud or self.base_frame is None:
             return
         offset = (self.clips[self.list_clips.currentRow()].start
-                  - self.hud.clock.begin).total_seconds() + self.clip_mid
+                  - self.hud.clock.begin).total_seconds() + self.clip_mid \
+            + self.shift_s()
         hud_img = pil_to_qimage(self.hud.frame(offset))
         self.canvas.set_images(self.base_frame, hud_img, self.hud, self.ratio)
 
@@ -727,7 +763,8 @@ class HudEditor(QMainWindow):
         if row < 0 or row >= len(self.clips):
             return None
         offset = (self.clips[row].start
-                  - self.hud.clock.begin).total_seconds() + self.clip_mid
+                  - self.hud.clock.begin).total_seconds() + self.clip_mid \
+            + self.shift_s()
         idx, _, _ = self.hud.clock.sample(offset)
         idx = max(0, min(len(self.hud.r.points) - 1, int(round(idx))))
         lon, lat = self.hud.r.points[idx][0], self.hud.r.points[idx][1]
@@ -1048,6 +1085,39 @@ class HudEditor(QMainWindow):
             self._extract_base(self.clips[row])
             self._render_preview()
 
+    # ───────── 时钟校准 ─────────
+    def shift_s(self) -> float:
+        """所有片段相对 KML 起点的平移秒数：正数向后（更晚），负数向前。"""
+        total = (self.spin_shift["d"].value() * 86400
+                 + self.spin_shift["h"].value() * 3600
+                 + self.spin_shift["m"].value() * 60
+                 + self.spin_shift["s"].value())
+        return -total if self.cmb_shift_dir.currentIndex() == 1 else total
+
+    def _set_shift(self, total: float) -> None:
+        """把总秒数拆回 天/时/分/秒 并同步方向控件（不触发渲染）。"""
+        sign_idx = 0 if total >= 0 else 1
+        rest = abs(total)
+        days, rest = divmod(rest, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes, seconds = divmod(rest, 60)
+        widgets = (self.cmb_shift_dir, *self.spin_shift.values())
+        for wdg in widgets:
+            wdg.blockSignals(True)
+        self.cmb_shift_dir.setCurrentIndex(sign_idx)
+        self.spin_shift["d"].setValue(int(days))
+        self.spin_shift["h"].setValue(int(hours))
+        self.spin_shift["m"].setValue(int(minutes))
+        self.spin_shift["s"].setValue(round(seconds, 1))
+        for wdg in widgets:
+            wdg.blockSignals(False)
+        self.lbl_shift.setText(f"{total:+.1f} 秒")
+
+    def _switch_shift(self, *_args) -> None:
+        self.lbl_shift.setText(f"{self.shift_s():+.1f} 秒")
+        if self.hud and self.base_frame is not None:
+            self._render_preview()
+
     # ───────── 预设 & 出片 ─────────
     def _save_preset(self) -> None:
         self._capture_layout()
@@ -1085,7 +1155,8 @@ class HudEditor(QMainWindow):
         self._capture_layout()
         layout = dict(self.layouts[self.ratio])
         self.worker = BakeWorker(self.folder, picked, self.ratio, layout,
-                                 self.fit, self.crop_x, self.rotate)
+                                 self.fit, self.crop_x, self.rotate,
+                                 self.shift_s())
         self.worker.log.connect(self.log.append)
         self.worker.done.connect(
             lambda ok, fail: self.log.append(f"批量结束：成功 {ok}，失败 {fail}"))
