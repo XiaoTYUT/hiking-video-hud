@@ -996,6 +996,8 @@ class Renderer:
         self.hr_bpm: List[float] = []
         self.hr_beats: List[float] = []
         self.hr_max: float = hr_max_of(self.hr_age)
+        # 短仪表盘逐秒抖动覆盖值（None = 用模型曲线值）
+        self.hr_display: float | None = None
         self._hr_cache = None                # 静态底图缓存（卡底 + 网格 + 标题 + 区间条）
         self.hr_recompute()
 
@@ -2003,6 +2005,8 @@ class Renderer:
         if i < n - 1 and f > 0.0:
             hr += (self.hr_bpm[i + 1] - hr) * f
             beats += (self.hr_beats[i + 1] - beats) * f
+        if getattr(self, "hr_display", None) is not None:
+            hr = float(self.hr_display)
 
         zone = hr_zone_index(hr, self.hr_max)
         zc = HR_ZONE_COLORS[zone]
@@ -2074,6 +2078,8 @@ class Renderer:
         if i < n - 1 and f > 0.0:
             hr += (self.hr_bpm[i + 1] - hr) * f
             beats += (self.hr_beats[i + 1] - beats) * f
+        if getattr(self, "hr_display", None) is not None:
+            hr = float(self.hr_display)
 
         zc = HR_ZONE_COLORS[hr_zone_index(hr, self.hr_max)]
 
