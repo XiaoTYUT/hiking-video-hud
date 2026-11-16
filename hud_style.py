@@ -141,7 +141,8 @@ def apply_style(r, cfg: dict, overlay: bool = False,
                        for n in (cfg["key_nodes"] or [])]
 
     if not overlay:
-        r.show_map = False          # 叠加层不画地图
+        # 叠加层默认不画地图；工程/样式里显式开启时遵从（短视频仪表盘也能带地图）
+        r.show_map = bool(cfg.get("show_map", False))
         r.segments = None
         r.use_segments = False
     r.hr_recompute()

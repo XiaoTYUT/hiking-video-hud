@@ -229,7 +229,7 @@ def apply_style(r: R.Renderer, cfg: dict, key_nodes: bool = False) -> None:
 
 
 class DashboardHud:
-    """只复用 Renderer 的仪表盘组件，不画地图、不画轨迹。"""
+    """只复用 Renderer 的仪表盘组件（轨迹层/地图导航按开关绘制）。"""
 
     def __init__(self, kml_path: Path, width: int, height: int,
                  style_source: Path | None = None,
@@ -260,7 +260,6 @@ class DashboardHud:
             # 工程保存的外观与布局最后生效：打开工程严格还原当时的样子，
             # 完整仪表盘后续改的共享样式不会改掉已有工程。
             apply_style(self.r, layout, key_nodes=True)
-        self.r.show_map = False
         # 轨迹图层：只画路线，不画地图
         self.show_trajectory = True
         if layout and "show_trajectory" in layout:
@@ -294,6 +293,9 @@ class DashboardHud:
             r._draw_slope_gauge(img, idx_f)
         if getattr(r, "show_progress_ring", False):
             r._draw_progress_ring(img, idx_f)
+        # 实时地图导航（勾选后与完整仪表盘同一套绘制，含瓦片与轨迹叠加）
+        if getattr(r, "show_map", False):
+            r._draw_map(img, d, idx_f)
         if getattr(r, "show_elev_profile", False):
             r._draw_elev_profile(img, d, idx_f)
         if getattr(r, "show_heart_card", False):

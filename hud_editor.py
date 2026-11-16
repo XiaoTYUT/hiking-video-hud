@@ -911,12 +911,22 @@ class HudEditor(QMainWindow):
                 return
             self.kml = Path(path)
             self.lbl_kml.setText(f"KML：{self.kml.name}")
+        start_s = None
+        row = self.list_clips.currentRow()
+        if 0 <= row < len(self.clips):
+            try:
+                clock = C.TrackClock(self.kml)
+                start_s = ((self.clips[row].start - clock.begin).total_seconds()
+                           + self.shift_s())
+            except Exception:
+                start_s = None
         try:
-            dlg = TrackMapDialog(self.kml, self)
+            dlg = TrackMapDialog(self.kml, self, start_s=start_s)
         except Exception as exc:  # 打开失败给出提示，不影响编辑器
             QMessageBox.warning(self, "地图打开失败", f"{exc}")
             return
-        self.log.append(f"打开轨迹地图：{self.kml.name}")
+        self.log.append(f"打开轨迹地图：{self.kml.name}" +
+                        (f"（片段首帧 {start_s:+.0f}s 处）" if start_s is not None else ""))
         dlg.exec_()
 
     def load_folder(self, folder: Path, kml: Path | None = None) -> None:
@@ -1036,7 +1046,7 @@ class HudEditor(QMainWindow):
             "hr_card_pos": list(r.hr_card_pos),
             "hr_card_w": r.hr_card_w,
             "hr_card_h": r.hr_card_h,
-            # 地图导航（9:16 暂不绘制，但设置随工程保存，以后可开）
+            # 地图导航（9:16 也可开启，勾选后叠加层同样绘制）
             "show_map": r.show_map,
             "map_show_trajectory": r.map_show_trajectory,
             "map_traj_ahead_m": r.map_traj_ahead_m,

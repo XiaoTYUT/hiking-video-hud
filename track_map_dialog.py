@@ -94,6 +94,44 @@ class TimeTag(QGraphicsItem):
         p.drawText(self._rect, Qt.AlignCenter, self.text)
 
 
+class StartMarker(QGraphicsItem):
+    """当前片段第一帧所在位置：蓝色锚点 + 引线 + 标签。"""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.text = text
+        self.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setZValue(40)
+        self._font = QFont("Microsoft YaHei", 8, QFont.Bold)
+        fm = QFontMetricsF(self._font)
+        w = fm.horizontalAdvance(text) + 12
+        h = fm.height() + 6
+        self._gap = 16
+        self._rect = QRectF(-w / 2, -h - self._gap, w, h)
+
+    def boundingRect(self) -> QRectF:
+        return self._rect.adjusted(-6, -4, 6, self._gap + 2)
+
+    def paint(self, p: QPainter, opt, widget=None) -> None:
+        p.setRenderHint(QPainter.Antialiasing, True)
+        blue = QColor(47, 128, 237)
+        p.setPen(QPen(QColor(0, 0, 0, 130), 3.5))
+        p.drawLine(QPointF(0, -self._gap + 1), QPointF(0, 0))
+        p.setPen(QPen(QColor(255, 255, 255, 240), 1.6))
+        p.drawLine(QPointF(0, -self._gap + 1), QPointF(0, 0))
+        # 锚点：蓝色实心 + 白边，比时间标签的锚点更醒目
+        p.setPen(QPen(QColor(255, 255, 255, 240), 2))
+        p.setBrush(QBrush(blue))
+        p.drawEllipse(QPointF(0, 0), 5, 5)
+        p.setPen(QPen(QColor(255, 255, 255, 230), 1.2))
+        p.setBrush(QBrush(blue))
+        p.drawRoundedRect(self._rect.adjusted(0.5, 0.5, -0.5, -0.5), 4, 4)
+        p.setFont(self._font)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(self._rect, Qt.AlignCenter, self.text)
+
+
 class TrackMapView(QGraphicsView):
     """地图视图：滚轮缩放、拖动平移、Shift 显示时间。
 
@@ -141,13 +179,17 @@ class TrackMapView(QGraphicsView):
 class TrackMapDialog(QDialog):
     """整条轨迹地图：缩放查看路线，按住 Shift 看每个点的到达时间。"""
 
-    def __init__(self, kml_path: Path, parent=None):
+    def __init__(self, kml_path: Path, parent=None, start_s: float | None = None):
         super().__init__(parent)
         self.kml_path = Path(kml_path)
         self.setWindowTitle(f"轨迹地图 — {self.kml_path.name}")
         self.resize(1180, 800)
 
         self._clock = C.TrackClock(self.kml_path)
+        self._start_s = start_s
+        self._start_outside = False
+        self._start_text = self._format_start_text()
+        self._start_marker: StartMarker | None = None
         self._pts: list[tuple[float, float, str]] = []
         self._labels: list[TimeTag] = []
         self._labels_on = False
@@ -170,7 +212,11 @@ class TrackMapDialog(QDialog):
         dist_km = float(self._clock.dist[-1]) / 1000.0 if len(self._clock.dist) else 0.0
         info.setText(f"{self.kml_path.name} · {len(self._clock.points)} 个轨迹点 · "
                      f"{dist_km:.2f} km · 滚轮缩放 / 拖动平移 / "
-                     f"<b>按住 Shift 显示到达时间（北京时间）</b>")
+                     f"<b>按住 Shift 显示到达时间（北京时间）</b>"
+                     + (f"<br><b style='color:#2F80ED'>{self._start_text}</b>"
+                        + ("（超出轨迹范围，取最近端点）"
+                           if self._start_outside else "")
+                        if self._start_text else ""))
         info.setWordWrap(True)
         lay.addWidget(info)
 
@@ -190,6 +236,7 @@ class TrackMapDialog(QDialog):
 
         if self._build_track():
             self._fitted = False
+            self._add_start_marker()
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)
@@ -265,6 +312,44 @@ class TrackMapDialog(QDialog):
         pad = max(self._track_rect.width(), self._track_rect.height()) * 0.35 + 200
         self.scene.setSceneRect(self._track_rect.adjusted(-pad, -pad, pad, pad))
         return True
+
+    # ── 片段首帧位置 ──
+    def _format_start_text(self) -> str | None:
+        """把片段首帧在轨迹上的秒数格式化成显示文字。"""
+        if self._start_s is None:
+            return None
+        wall = float(getattr(self._clock, "wall_s", 0.0) or 0.0)
+        t = float(self._start_s)
+        self._start_outside = wall > 0 and (t < 0 or t > wall)
+        t = min(max(t, 0.0), wall) if wall > 0 else max(0.0, t)
+        if self._clock.begin.year >= 2000:
+            txt = (self._clock.begin + timedelta(seconds=t)).strftime("%H:%M:%S")
+        else:
+            sec = int(t)
+            txt = f"T+{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
+        return "首帧 " + txt
+
+    def _add_start_marker(self) -> None:
+        """在轨迹上标出当前片段第一帧的位置。"""
+        if not self._start_text or not self._pts:
+            return
+        wall = float(getattr(self._clock, "wall_s", 0.0) or 0.0)
+        t = float(self._start_s)
+        t = min(max(t, 0.0), wall) if wall > 0 else max(0.0, t)
+        idx_f, _, _ = self._clock.sample(t)
+        pts = self._clock.points
+        idx_f = max(0.0, min(len(pts) - 1.0, float(idx_f)))
+        j = int(idx_f)
+        f = idx_f - j
+        lon, lat = pts[j][0], pts[j][1]
+        if j < len(pts) - 1 and f > 0.0:
+            lon += (pts[j + 1][0] - lon) * f
+            lat += (pts[j + 1][1] - lat) * f
+        x, y = _lonlat_to_webmerc_px(*_wgs84_to_gcj02(lon, lat), self._z_fit)
+        tag = StartMarker(self._start_text)
+        tag.setPos(x, y)
+        self.scene.addItem(tag)
+        self._start_marker = tag
 
     def _fit_view(self) -> None:
         pad = max(self._track_rect.width(), self._track_rect.height()) * 0.08 + 20
