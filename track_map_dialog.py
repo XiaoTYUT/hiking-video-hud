@@ -55,7 +55,7 @@ _TILE_POOL.setMaxThreadCount(6)
 
 
 class TimeTag(QGraphicsItem):
-    """固定屏幕尺寸的到达时间标签（黑底白字）。"""
+    """固定屏幕尺寸的到达时间标签（黑底白字），带引线指向轨迹点。"""
 
     def __init__(self, text: str):
         super().__init__()
@@ -65,16 +65,29 @@ class TimeTag(QGraphicsItem):
         self.setZValue(30)
         self._font = QFont("Microsoft YaHei", 8)
         fm = QFontMetricsF(self._font)
-        self._rect = QRectF(7, -fm.height() - 8,
-                            fm.horizontalAdvance(text) + 10, fm.height() + 5)
+        w = fm.horizontalAdvance(text) + 10
+        h = fm.height() + 5
+        # 标签居中悬在点上方，底部留 14px 引线
+        self._gap = 14
+        self._rect = QRectF(-w / 2, -h - self._gap, w, h)
 
     def boundingRect(self) -> QRectF:
-        return self._rect
+        return self._rect.adjusted(-4, -3, 4, self._gap)
 
     def paint(self, p: QPainter, opt, widget=None) -> None:
         p.setRenderHint(QPainter.Antialiasing, True)
+        # 引线：从轨迹点竖直连到标签底部（深色描边 + 白色实线，保证浅色底图上也清楚）
+        p.setPen(QPen(QColor(0, 0, 0, 130), 3.5))
+        p.drawLine(QPointF(0, -self._gap + 1), QPointF(0, 0))
+        p.setPen(QPen(QColor(255, 255, 255, 240), 1.6))
+        p.drawLine(QPointF(0, -self._gap + 1), QPointF(0, 0))
+        # 轨迹点上的锚点
+        p.setPen(QPen(QColor(0, 0, 0, 190), 1))
+        p.setBrush(QBrush(QColor(255, 255, 255, 245)))
+        p.drawEllipse(QPointF(0, 0), 3, 3)
+        # 标签
         p.setPen(QPen(QColor(0, 0, 0, 160), 1))
-        p.setBrush(QBrush(QColor(0, 0, 0, 178)))
+        p.setBrush(QBrush(QColor(0, 0, 0, 185)))
         p.drawRoundedRect(self._rect.adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
         p.setFont(self._font)
         p.setPen(QColor(255, 255, 255))
