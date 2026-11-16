@@ -40,6 +40,7 @@ STYLE_GROUPS = [
         ("node_color", "节点", "color"),
     ]),
     ("动态坡度仪", [
+        ("show_slope_gauge", "显示坡度仪", "bool"),
         ("gauge_style", "样式", "combo", ["arc", "card", "profile"]),
         ("gauge_label_size", "标签字号", "num", 6, 90, 1, 1),
         ("gauge_value_size", "数值字号", "num", 6, 120, 1, 1),
@@ -51,15 +52,18 @@ STYLE_GROUPS = [
         ("gauge_value_dy", "数值偏移", "num", -300, 300, 1, 0),
     ]),
     ("进度环", [
+        ("show_progress_ring", "显示进度环", "bool"),
         ("progress_ring_style", "样式", "combo", ["circle", "capsule"]),
         ("ring_progress_color", "进度色", "color"),
     ]),
     ("海拔一览图", [
+        ("show_elev_profile", "显示海拔剖面", "bool"),
         ("elev_title_scale", "标题倍率", "num", 0.5, 3, 0.05, 2),
         ("elev_stat_scale", "统计倍率", "num", 0.5, 3, 0.05, 2),
         ("elev_axis_scale", "刻度倍率", "num", 0.5, 3, 0.05, 2),
     ]),
     ("心率卡", [
+        ("show_heart_card", "显示心率卡", "bool"),
         ("hr_card_style", "样式", "combo", ["pulse", "ecg"]),
         ("hr_age", "年龄", "num", 10, 90, 1, 0),
         ("hr_rest", "静息心率", "num", 35, 110, 1, 0),

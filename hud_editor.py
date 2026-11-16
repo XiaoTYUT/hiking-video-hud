@@ -396,63 +396,10 @@ class HudEditor(QMainWindow):
         crop_row.addWidget(self.sld_crop, 1)
         rv.addLayout(crop_row)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        box = QWidget()
-        bv = QVBoxLayout(box)
-        self.spins: dict[str, dict[str, QDoubleSpinBox]] = {}
-        self.checks: dict[str, QCheckBox] = {}
-        for key, name, flag in COMPONENTS:
-            gb = QGroupBox(name)
-            gv = QVBoxLayout(gb)
-            chk = QCheckBox("显示")
-            self.checks[key] = chk
-            if flag:
-                chk.toggled.connect(lambda on, f=flag: self._toggle(f, on))
-            else:
-                chk.setChecked(True)
-                chk.setEnabled(False)
-            gv.addWidget(chk)
-            grid = QGridLayout()
-            grid.setHorizontalSpacing(4)
-            grid.setVerticalSpacing(4)
-            # 第一行：位置 X / Y；第二行：尺寸
-            self.spins[key] = {}
-            for col, (attr, label) in enumerate((("x", "X"), ("y", "Y"))):
-                grid.addWidget(QLabel(label), 0, col * 2)
-                sp = QDoubleSpinBox()
-                sp.setRange(-2000, 4000)
-                sp.setDecimals(1)
-                sp.setSingleStep(5)
-                sp.setFixedWidth(84)
-                sp.valueChanged.connect(
-                    lambda _v, k=key, a=attr: self._on_spin(k, a))
-                self.spins[key][attr] = sp
-                grid.addWidget(sp, 0, col * 2 + 1)
-
-            size_specs = ([("scale", "大小")] if key in ("panel", "track") else
-                          [("w", "宽"), ("h", "高")] if key in ("elev", "heart")
-                          else [("size", "大小")])
-            for col, (attr, label) in enumerate(size_specs):
-                grid.addWidget(QLabel(label), 1, col * 2)
-                sp = QDoubleSpinBox()
-                sp.setRange(0, 4000)
-                sp.setDecimals(2 if key in ("panel", "track") else 1)
-                sp.setSingleStep(0.05 if key in ("panel", "track") else 5)
-                sp.setFixedWidth(84)
-                sp.valueChanged.connect(
-                    lambda _v, k=key, a=attr: self._on_spin(k, a))
-                self.spins[key][attr] = sp
-                grid.addWidget(sp, 1, col * 2 + 1)
-            gv.addLayout(grid)
-            bv.addWidget(gb)
-
-        bv.addStretch(1)
-        scroll.setWidget(box)
-        self.tabs = QTabWidget()
-        self.tabs.addTab(scroll, "布局")
-        self.tabs.addTab(self._build_style_tab(), "外观与仪表配置")
-        rv.addWidget(self.tabs, 1)
+        title = QLabel("外观与仪表配置")
+        title.setStyleSheet("font-weight:600;padding:2px 4px")
+        rv.addWidget(title)
+        rv.addWidget(self._build_style_tab(), 1)
 
         for btn, slot in (("刷新预览", self._render_preview),
                           ("保存预设…", self._save_preset),
@@ -695,7 +642,6 @@ class HudEditor(QMainWindow):
                                   self.layouts[self.ratio])
         self.canvas.renderer = self.hud.r
         self.canvas.ratio = self.ratio
-        self._sync_spins()
         self._refresh_style()
         self._refresh_nodes()
 
@@ -718,85 +664,19 @@ class HudEditor(QMainWindow):
                   - self.hud.clock.begin).total_seconds() + self.clip_mid
         hud_img = pil_to_qimage(self.hud.frame(offset))
         self.canvas.set_images(self.base_frame, hud_img, self.hud, self.ratio)
-        self._sync_spins()
 
     # ───────── 参数联动 ─────────
-    def _toggle(self, flag: str, on: bool) -> None:
-        if not self.hud:
-            return
-        if flag == "show_trajectory":
-            self.hud.show_trajectory = on
-        else:
-            setattr(self.hud.r, flag, on)
-        self._schedule()
-
     def _on_canvas_changed(self) -> None:
         self._schedule()
 
     def _on_canvas_selected(self, key: str) -> None:
-        self._sync_spins(selected=key)
+        self.canvas.current = key
+        self.canvas.update()
 
     def _schedule(self) -> None:
         self._capture_layout()
-        self._sync_spins()
         self._timer.start(160)
         self._style_timer.start(400)
-
-    def _on_spin(self, key: str, attr: str) -> None:
-        if not self.hud:
-            return
-        r = self.hud.r
-        sp = self.spins[key]
-        x, y = sp["x"].value(), sp["y"].value()
-        if key == "track":
-            r.trajectory_offset = (x, y)
-            r.trajectory_scale = max(0.1, min(5.0, sp["scale"].value()))
-        elif key == "panel":
-            r.panel_pos = (x, y)
-            r.panel_scale = max(0.3, min(4.0, sp["scale"].value()))
-        elif key == "gauge":
-            r.slope_gauge_pos = (x, y)
-            r.slope_gauge_size = sp["size"].value()
-        elif key == "ring":
-            r.progress_ring_pos = (x, y)
-            r.progress_ring_size = sp["size"].value()
-        elif key == "elev":
-            r.elev_profile_pos = (x, y)
-            r.elev_profile_w = max(120.0, sp["w"].value())
-            r.elev_profile_h = max(80.0, sp["h"].value())
-        elif key == "heart":
-            r.hr_card_pos = (x, y)
-            r.hr_card_w = max(100.0, sp["w"].value())
-            r.hr_card_h = max(60.0, sp["h"].value())
-        self._schedule()
-
-    def _sync_spins(self, selected: str = "") -> None:
-        if not self.hud:
-            return
-        r = self.hud.r
-        vals = {
-            "track": (r.trajectory_offset, {"scale": r.trajectory_scale}),
-            "panel": (r.panel_pos, {"scale": r.panel_scale}),
-            "gauge": (r.slope_gauge_pos, {"size": r.slope_gauge_size}),
-            "ring": (r.progress_ring_pos, {"size": r.progress_ring_size}),
-            "elev": (r.elev_profile_pos, {"w": r.elev_profile_w,
-                                          "h": r.elev_profile_h}),
-            "heart": (r.hr_card_pos, {"w": r.hr_card_w, "h": r.hr_card_h}),
-        }
-        self.checks["track"].setChecked(self.hud.show_trajectory)
-        self.checks["gauge"].setChecked(r.show_slope_gauge)
-        self.checks["ring"].setChecked(r.show_progress_ring)
-        self.checks["elev"].setChecked(r.show_elev_profile)
-        self.checks["heart"].setChecked(r.show_heart_card)
-        for key, (pos, extra) in vals.items():
-            sp = self.spins[key]
-            for name, val in (("x", pos[0]), ("y", pos[1]), *extra.items()):
-                sp[name].blockSignals(True)
-                sp[name].setValue(float(val))
-                sp[name].blockSignals(False)
-                sp[name].setEnabled(self.checks[key].isChecked())
-        if selected:
-            self.canvas.current = selected
 
     def _capture_layout(self) -> None:
         """把画布当前参数记成可保存/可烧录的布局字典。"""
@@ -935,6 +815,8 @@ class HudEditor(QMainWindow):
                     self._add_color(g, row, label, attr)
                 elif kind == "combo":
                     self._add_combo(g, row, label, attr, item[3])
+                elif kind == "bool":
+                    self._add_bool(g, row, label, attr)
             lay.addWidget(gb)
 
         root = QTabWidget()
@@ -1037,6 +919,22 @@ class HudEditor(QMainWindow):
             sp.blockSignals(True)
             sp.setValue(float(getattr(self.hud.r, attr)))
             sp.blockSignals(False)
+
+        self._refreshers.append(refresh)
+
+    def _add_bool(self, grid: QGridLayout, row: int, label: str,
+                  attr: str) -> None:
+        """开关型配置（各组件的“显示”）：与完整仪表盘共用同一个属性。"""
+        chk = QCheckBox(label)
+        grid.addWidget(chk, row, 0, 1, 2)
+        chk.toggled.connect(lambda on, a=attr: self._style_set(a, bool(on)))
+
+        def refresh() -> None:
+            if not self.hud:
+                return
+            chk.blockSignals(True)
+            chk.setChecked(bool(getattr(self.hud.r, attr)))
+            chk.blockSignals(False)
 
         self._refreshers.append(refresh)
 
