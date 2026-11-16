@@ -270,6 +270,9 @@ class BakeWorker(QThread):
         out_dir = self.folder / "_hud"
         for clip in self.clips:
             try:
+                note = C.clip_range_note(clip, clock)
+                if note:
+                    self.log.emit(f"{clip.path.name}：{note}")
                 self.log.emit(f"开始 {clip.path.name} …")
                 out = out_dir / f"{clip.path.stem}_hud_{self.ratio.replace(':', 'x')}.mp4"
                 C.bake_clip(clip, clock, out, 30, width, height, 8, None,

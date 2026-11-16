@@ -188,6 +188,25 @@ class TrackClock:
 
 # ─────────────────────── 现有仪表盘复用 ───────────────────────
 
+def clip_range_note(clip: ClipInfo, clock: TrackClock) -> str:
+    """片段相对轨迹时间范围的说明；空串表示完全落在范围内。
+
+    越界片段不会报错：frame() 会把时间夹到端点，整段或边界外部分
+    冻结在起点 / 终点数据（里程、海拔、耗时、轨迹位置、进度一致冻结）。
+    """
+    start = (clip.start - clock.begin).total_seconds()
+    end = start + clip.duration
+    if end <= 0:
+        return "早于轨迹起点：整段按起点数据冻结"
+    if start >= clock.wall_s:
+        return "晚于轨迹终点：整段按终点数据冻结"
+    if start < 0:
+        return "跨越轨迹起点：起点前按起点数据冻结"
+    if end > clock.wall_s:
+        return "跨越轨迹终点：终点后按终点数据冻结"
+    return ""
+
+
 def find_style_source(explicit: str = "") -> Path | None:
     """定位仪表盘样式：显式指定优先，否则取上次工程的设置。"""
     if explicit:
@@ -247,9 +266,13 @@ class DashboardHud:
 
     def frame(self, t_since_begin: float) -> Image.Image:
         r = self.r
-        idx_f, _, _ = self.clock.sample(t_since_begin)
+        # 越界时间一律夹到轨迹时间范围：
+        #   片头早于起点 → 冻结起点数据；片尾晚于终点 → 冻结终点数据；
+        #   跨边界的片段在边界内仍按真实时间正常推进。
+        t = min(max(t_since_begin, 0.0), self.clock.wall_s)
+        idx_f, _, _ = self.clock.sample(t)
         idx_f = max(0.0, min(len(r.points) - 1, idx_f))
-        elapsed = min(max(t_since_begin, 0.0), self.clock.wall_s)
+        elapsed = t
 
         img = Image.new("RGBA", (r.width, r.height), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
@@ -507,17 +530,17 @@ def main() -> None:
     failures: List[Tuple[str, str]] = []
     for clip in clips:
         end = clip.start + timedelta(seconds=clip.duration)
-        in_range = end > clock.begin and clip.start < clock.begin + timedelta(seconds=clock.wall_s)
+        note = clip_range_note(clip, clock)
         if args.list:
             mid = (clip.start - clock.begin).total_seconds() + clip.duration / 2
             _, dist_m, elev = clock.sample(mid)
             print(f"{clip.path.name:14s} {clip.start:%H:%M:%S}  {clip.duration:6.1f}s  "
                   f"{dist_m / 1000:5.2f} km  {elev:6.0f} m"
-                  f"{'' if in_range else '  [超出轨迹范围]'}")
+                  f"{'  [' + note + ']' if note else ''}")
             continue
         print(f"\n{clip.path.name}  {clip.start:%H:%M:%S} → {end:%H:%M:%S}  "
               f"{clip.duration:.1f}s  ({clip.start_source})"
-              f"{'' if in_range else '  [超出轨迹时间范围]'}")
+              f"{'  [' + note + ']' if note else ''}")
 
         suffix = (f"_hud_{args.ratio.replace(':', 'x')}.mp4" if args.bake
                   else "_hud.mov")
