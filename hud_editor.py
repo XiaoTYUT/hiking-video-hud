@@ -550,6 +550,7 @@ class HudEditor(QMainWindow):
         return {
             "version": 1,
             "folder": str(self.folder) if self.folder else "",
+            "kml": str(self.kml) if self.kml else "",
             "ratio": self.ratio,
             "fit": self.fit,
             "crop_x": self.crop_x,
@@ -607,7 +608,13 @@ class HudEditor(QMainWindow):
         self.spin_audio.setValue(int(data.get("audio_kbps", 192)))
 
         if data.get("folder"):
-            self.load_folder(folder)
+            saved_kml = Path(data["kml"]) if data.get("kml") else None
+            if saved_kml and saved_kml.is_file():
+                self.load_folder(folder, saved_kml)
+            else:
+                if saved_kml:
+                    self.log.append(f"工程记录的 KML 已不存在，改用目录内轨迹：{saved_kml.name}")
+                self.load_folder(folder)
 
         checked = set(data.get("checked") or [])
         for i in range(self.list_clips.count()):
