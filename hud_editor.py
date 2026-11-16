@@ -19,8 +19,8 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QHBoxLayout,
                              QLabel, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox,
-                             QPushButton, QSlider, QTextEdit, QVBoxLayout,
-                             QWidget)
+                             QPushButton, QSlider, QSpinBox, QTextEdit,
+                             QVBoxLayout, QWidget)
 
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -257,30 +257,44 @@ class BakeWorker(QThread):
 
     def __init__(self, folder: Path, clips, ratio: str, layout: dict,
                  fit: str = "crop", crop_x: float = 0.5,
-                 rotate: int = 90, shift_s: float = 0.0):
+                 rotate: int = 90, shift_s: float = 0.0,
+                 mode: str = "bake", fps: int = 30,
+                 crf: int = 18, preset: str = "veryfast",
+                 audio_kbps: int = 192):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
         self.fit, self.crop_x = fit, crop_x
         self.rotate = rotate
         self.shift_s = shift_s
+        self.mode, self.fps = mode, fps
+        self.crf, self.preset, self.audio_kbps = crf, preset, audio_kbps
 
     def run(self):
         ok = fail = 0
         kml = next(self.folder.glob("*.kml"))
         clock = C.TrackClock(kml)
         width, height = C.RATIOS[self.ratio]
+        tag = self.ratio.replace(":", "x")
         out_dir = self.folder / "_hud"
+        is_mov = self.mode == "mov"
         for clip in self.clips:
             try:
                 note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
                     self.log.emit(f"{clip.path.name}：{note}")
-                self.log.emit(f"开始 {clip.path.name} …")
-                out = out_dir / f"{clip.path.stem}_hud_{self.ratio.replace(':', 'x')}.mp4"
-                C.bake_clip(clip, clock, out, 30, width, height, 8, None,
-                            self.layout, self.fit, self.crop_x, self.rotate,
-                            self.shift_s)
+                out = out_dir / (f"{clip.path.stem}_hud_{tag}.mov" if is_mov
+                                 else f"{clip.path.stem}_hud_{tag}.mp4")
+                self.log.emit(f"开始{'生成' if is_mov else '烧录'} "
+                              f"{clip.path.name} …")
+                if is_mov:
+                    C.render_clip(clip, clock, out, self.fps, width, height, 8,
+                                  None, self.layout, self.shift_s)
+                else:
+                    C.bake_clip(clip, clock, out, self.fps, width, height, 8,
+                                None, self.layout, self.fit, self.crop_x,
+                                self.rotate, self.shift_s, self.crf,
+                                self.preset, self.audio_kbps)
                 ok += 1
                 self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
             except Exception as exc:  # 单段失败不中断
@@ -353,7 +367,7 @@ class HudEditor(QMainWindow):
         row.addWidget(btn_none)
         lv.addWidget(self.btn_folder)
         lv.addWidget(self.lbl_kml)
-        lv.addWidget(QLabel("片段（勾选后批量烧录）"))
+        lv.addWidget(QLabel("片段（勾选后批量输出）"))
         lv.addWidget(self.list_clips, 1)
         lv.addLayout(row)
 
@@ -429,6 +443,57 @@ class HudEditor(QMainWindow):
             self.spin_shift[key] = sp
             cal_grid.addWidget(sp, 1, col)
         rv.addLayout(cal_grid)
+
+        # 输出方式与编码参数：透明 MOV 只出仪表盘，烧录版叠加原片
+        out_grid = QGridLayout()
+        out_grid.setHorizontalSpacing(6)
+        out_grid.setVerticalSpacing(4)
+        out_grid.addWidget(QLabel("输出"), 0, 0)
+        self.cmb_mode = QComboBox()
+        self.cmb_mode.addItems(["烧录成片 MP4（叠加原片）",
+                                "透明仪表盘 MOV（无原片）"])
+        self.cmb_mode.currentIndexChanged.connect(self._switch_mode)
+        out_grid.addWidget(self.cmb_mode, 0, 1, 1, 2)
+
+        out_grid.addWidget(QLabel("帧率"), 1, 0)
+        self.spin_fps = QSpinBox()
+        self.spin_fps.setRange(12, 120)
+        self.spin_fps.setValue(30)
+        self.spin_fps.setSuffix(" fps")
+        out_grid.addWidget(self.spin_fps, 1, 1, 1, 2)
+
+        self.lbl_crf = QLabel("画质 CRF")
+        self.spin_crf = QSpinBox()
+        self.spin_crf.setRange(14, 32)
+        self.spin_crf.setValue(18)
+        self.spin_crf.setToolTip("数值越小画质越好、文件越大；18 接近视觉无损")
+        out_grid.addWidget(self.lbl_crf, 2, 0)
+        out_grid.addWidget(self.spin_crf, 2, 1, 1, 2)
+
+        self.lbl_preset = QLabel("编码速度")
+        self.cmb_preset = QComboBox()
+        self.cmb_preset.addItems(["最快（体积大）", "标准", "高质量（慢）"])
+        out_grid.addWidget(self.lbl_preset, 3, 0)
+        out_grid.addWidget(self.cmb_preset, 3, 1, 1, 2)
+
+        self.lbl_audio = QLabel("音频码率")
+        self.spin_audio = QSpinBox()
+        self.spin_audio.setRange(96, 320)
+        self.spin_audio.setSingleStep(32)
+        self.spin_audio.setValue(192)
+        self.spin_audio.setSuffix(" kbps")
+        out_grid.addWidget(self.lbl_audio, 4, 0)
+        out_grid.addWidget(self.spin_audio, 4, 1, 1, 2)
+
+        self.lbl_mov_hint = QLabel("透明 MOV 为 PNG 无损编码，无需画质设置")
+        self.lbl_mov_hint.setWordWrap(True)
+        self.lbl_mov_hint.setStyleSheet("color:#8b96a6;font-size:12px")
+        out_grid.addWidget(self.lbl_mov_hint, 5, 0, 1, 3)
+        self.lbl_mov_hint.setVisible(False)
+        self.bake_only = (self.lbl_crf, self.spin_crf, self.lbl_preset,
+                          self.cmb_preset, self.lbl_audio, self.spin_audio)
+        rv.addLayout(out_grid)
+
         rv.addStretch(1)   # 参数区靠上，按钮与日志贴底
 
         # 外观与仪表配置：与完整仪表盘共用同一个窗口、同一份代码
@@ -442,6 +507,8 @@ class HudEditor(QMainWindow):
                           ("烧录勾选片段", self._bake_checked)):
             b = QPushButton(btn)
             b.clicked.connect(slot)
+            if slot == self._bake_checked:
+                self.btn_bake = b
             rv.addWidget(b)
 
         self.log = QTextEdit()
@@ -452,6 +519,7 @@ class HudEditor(QMainWindow):
         lay.addWidget(left)
         lay.addWidget(self.canvas, 1)
         lay.addWidget(right)
+        self._switch_mode(self.cmb_mode.currentIndex())
 
     # ───────── 工程 ─────────
     def _project_data(self) -> dict:
@@ -470,6 +538,11 @@ class HudEditor(QMainWindow):
             "crop_x": self.crop_x,
             "rotate": self.rotate,
             "sync_shift": self.shift_s(),
+            "out_mode": self.out_mode,
+            "fps": int(self.spin_fps.value()),
+            "crf": int(self.spin_crf.value()),
+            "preset": self.out_preset(),
+            "audio_kbps": int(self.spin_audio.value()),
             "checked": checked,
             "current": current,
             "layouts": self.layouts,
@@ -508,6 +581,14 @@ class HudEditor(QMainWindow):
         self.sld_crop.setEnabled(self.fit == "crop")
         self._set_shift(float(data.get("sync_shift", 0.0)))
 
+        self.cmb_mode.setCurrentIndex(1 if data.get("out_mode") == "mov" else 0)
+        self.spin_fps.setValue(int(data.get("fps", 30)))
+        self.spin_crf.setValue(int(data.get("crf", 18)))
+        self.cmb_preset.setCurrentIndex(
+            {"veryfast": 0, "medium": 1, "slow": 2}.get(
+                data.get("preset", "veryfast"), 0))
+        self.spin_audio.setValue(int(data.get("audio_kbps", 192)))
+
         if data.get("folder"):
             self.load_folder(folder)
 
@@ -544,6 +625,11 @@ class HudEditor(QMainWindow):
         self.sld_crop.blockSignals(True)
         self.sld_crop.setValue(50)
         self.sld_crop.blockSignals(False)
+        self.cmb_mode.setCurrentIndex(0)
+        self.spin_fps.setValue(30)
+        self.spin_crf.setValue(18)
+        self.cmb_preset.setCurrentIndex(0)
+        self.spin_audio.setValue(192)
         self._set_shift(0.0)
         self.lbl_kml.setText("未选择")
         self.project_path = None
@@ -802,6 +888,21 @@ class HudEditor(QMainWindow):
         cfg["key_nodes_kml"] = self.kml.name
         HS.merge_style(cfg)
 
+    def _switch_mode(self, idx: int) -> None:
+        """切换输出方式：透明 MOV 隐藏画质项（PNG 无损），烧录版显示。"""
+        is_mov = idx == 1
+        for wdg in self.bake_only:
+            wdg.setVisible(not is_mov)
+        self.lbl_mov_hint.setVisible(is_mov)
+        self.btn_bake.setText("生成勾选片段" if is_mov else "烧录勾选片段")
+
+    @property
+    def out_mode(self) -> str:
+        return "mov" if self.cmb_mode.currentIndex() == 1 else "bake"
+
+    def out_preset(self) -> str:
+        return ("veryfast", "medium", "slow")[self.cmb_preset.currentIndex()]
+
     def _switch_ratio(self, ratio: str) -> None:
         self._capture_layout()
         self.ratio = ratio
@@ -907,18 +1008,24 @@ class HudEditor(QMainWindow):
         picked = [self.clips[i] for i in range(self.list_clips.count())
                   if self.list_clips.item(i).checkState() == Qt.Checked]
         if not picked:
-            QMessageBox.information(self, "未选择", "请先勾选要烧录的片段")
+            QMessageBox.information(self, "未选择", "请先勾选要输出的片段")
             return
         self._capture_layout()
         layout = dict(self.layouts[self.ratio])
+        mode = self.out_mode
         self.worker = BakeWorker(self.folder, picked, self.ratio, layout,
                                  self.fit, self.crop_x, self.rotate,
-                                 self.shift_s())
+                                 self.shift_s(), mode,
+                                 int(self.spin_fps.value()),
+                                 int(self.spin_crf.value()), self.out_preset(),
+                                 int(self.spin_audio.value()))
         self.worker.log.connect(self.log.append)
         self.worker.done.connect(
             lambda ok, fail: self.log.append(f"批量结束：成功 {ok}，失败 {fail}"))
         self.worker.start()
-        self.log.append(f"开始烧录 {len(picked)} 段（{self.ratio}）…")
+        self.log.append(f"开始{'生成透明 MOV' if mode == 'mov' else '烧录'}"
+                        f" {len(picked)} 段（{self.ratio}，"
+                        f"{self.spin_fps.value()} fps）…")
 
 
 def main() -> None:

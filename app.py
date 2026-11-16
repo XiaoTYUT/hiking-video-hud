@@ -3918,7 +3918,7 @@ def _build_startup_dialog() -> QDialog:
     btn_full.clicked.connect(lambda: pick("full"))
     lay.addWidget(btn_full)
 
-    btn_clip = QPushButton("为每个视频生成小仪表盘    ·    9:16 / 16:9 烧录成片")
+    btn_clip = QPushButton("为每个视频生成小仪表盘    ·    9:16 / 16:9 烧录或透明 MOV")
     btn_clip.clicked.connect(lambda: pick("clip"))
     lay.addWidget(btn_clip)
 

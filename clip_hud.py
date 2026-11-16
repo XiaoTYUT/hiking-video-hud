@@ -394,7 +394,8 @@ def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
         out_path.parent.mkdir(parents=True, exist_ok=True)
         res = subprocess.run(
             [_ffmpeg(), "-y", "-framerate", str(fps),
-             "-i", str(frames_dir / "%05d.png"), "-c:v", "png", str(out_path)],
+             "-i", str(frames_dir / "%05d.png"), "-c:v", "png",
+             "-r", str(fps), str(out_path)],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
         )
         if res.returncode != 0:
@@ -406,7 +407,9 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
               fps: int, width: int, height: int, jobs: int,
               style_path: Path | None, layout: dict | None = None,
               fit: str = "crop", crop_x: float = 0.5,
-              rotate: int = 0, shift_s: float = 0.0) -> Path:
+              rotate: int = 0, shift_s: float = 0.0,
+              crf: int = 18, preset: str = "veryfast",
+              audio_kbps: int = 192) -> Path:
     """把 HUD 直接烧录进原片，输出带声音的完整新视频（H.264/AAC）。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
@@ -423,8 +426,10 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
              "-framerate", str(fps), "-i", str(frames_dir / "%05d.png"),
              "-filter_complex", base,
              "-map", "[v]", "-map", "0:a?",
-             "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
-             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+             "-c:v", "libx264", "-crf", str(int(crf)), "-preset", preset,
+             "-pix_fmt", "yuv420p", "-r", str(fps),
+             "-c:a", "aac", "-b:a", f"{int(audio_kbps)}k",
+             "-t", f"{clip.duration:.3f}",
              "-movflags", "+faststart", str(out_path)],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
         )
