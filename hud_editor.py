@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -358,6 +359,7 @@ class HudEditor(QMainWindow):
         self.lbl_kml.setStyleSheet("color:#8b96a6;font-size:12px")
         self.list_clips = QListWidget()
         self.list_clips.currentRowChanged.connect(self._pick_clip)
+        self.list_clips.itemDoubleClicked.connect(self._open_clip_external)
         row = QHBoxLayout()
         btn_all = QPushButton("全选")
         btn_all.clicked.connect(lambda: self._check_all(True))
@@ -367,7 +369,7 @@ class HudEditor(QMainWindow):
         row.addWidget(btn_none)
         lv.addWidget(self.btn_folder)
         lv.addWidget(self.lbl_kml)
-        lv.addWidget(QLabel("片段（勾选后批量输出）"))
+        lv.addWidget(QLabel("片段（勾选批量输出 · 双击试看）"))
         lv.addWidget(self.list_clips, 1)
         lv.addLayout(row)
 
@@ -749,6 +751,15 @@ class HudEditor(QMainWindow):
         for i in range(self.list_clips.count()):
             self.list_clips.item(i).setCheckState(
                 Qt.Checked if on else Qt.Unchecked)
+
+    def _open_clip_external(self, item: QListWidgetItem) -> None:
+        """双击片段：用系统默认播放器打开原始视频。"""
+        row = self.list_clips.row(item)
+        if not (0 <= row < len(self.clips)):
+            return
+        path = self.clips[row].path
+        self.log.append(f"用系统播放器打开：{path.name}")
+        os.startfile(str(path))
 
     def _pick_clip(self, row: int) -> None:
         if row < 0 or row >= len(self.clips):
