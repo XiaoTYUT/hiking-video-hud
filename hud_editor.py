@@ -20,8 +20,8 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QHBoxLayout,
                              QLabel, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox,
-                             QPushButton, QSlider, QSpinBox, QTextEdit,
-                             QVBoxLayout, QWidget)
+                             QPushButton, QProgressBar, QSlider, QSpinBox,
+                             QTextEdit, QVBoxLayout, QWidget)
 
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -258,13 +258,14 @@ class HudCanvas(QWidget):
 class BakeWorker(QThread):
     log = pyqtSignal(str)
     done = pyqtSignal(int, int)
+    progress = pyqtSignal(int, str)   # 百分比, 状态文字
 
     def __init__(self, folder: Path, clips, ratio: str, layout: dict,
                  fit: str = "crop", crop_x: float = 0.5,
                  rotate: int = 90, shift_s: float = 0.0,
                  mode: str = "bake", fps: int = 30,
                  crf: int = 18, preset: str = "veryfast",
-                 audio_kbps: int = 192):
+                 audio_kbps: int = 192, kml: Path | None = None):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
@@ -273,16 +274,49 @@ class BakeWorker(QThread):
         self.shift_s = shift_s
         self.mode, self.fps = mode, fps
         self.crf, self.preset, self.audio_kbps = crf, preset, audio_kbps
+        self.kml = kml
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def should_stop(self) -> bool:
+        return self._cancel
 
     def run(self):
         ok = fail = 0
-        kml = next(self.folder.glob("*.kml"))
-        clock = C.TrackClock(kml)
+        try:
+            clock = C.TrackClock(self.kml or next(self.folder.glob("*.kml")))
+        except Exception as exc:
+            self.log.emit(f"轨迹读取失败：{exc}")
+            self.done.emit(0, 0)
+            return
         width, height = C.RATIOS[self.ratio]
         tag = self.ratio.replace(":", "x")
         out_dir = self.folder / "_hud"
         is_mov = self.mode == "mov"
-        for clip in self.clips:
+        per_clip = [max(1, int(round(c.duration * self.fps))) for c in self.clips]
+        total_frames = max(1, sum(per_clip))
+        done_frames = 0
+        cancelled = False
+
+        for idx, clip in enumerate(self.clips, 1):
+            if self._cancel:
+                cancelled = True
+                break
+            per_total = per_clip[idx - 1]
+            base = done_frames
+
+            def on_progress(done, total, idx=idx, clip=clip, base=base,
+                            per_total=per_total):
+                pct = int((base + done * per_total / max(total, 1))
+                          * 100 / total_frames)
+                text = (f"第 {idx}/{len(self.clips)} 段 {clip.path.name}\n"
+                        f"{done}/{total} 帧")
+                if total and done >= total:
+                    text += " · 正在编码…"
+                self.progress.emit(min(pct, 99), text)
+
             try:
                 note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
@@ -293,17 +327,32 @@ class BakeWorker(QThread):
                               f"{clip.path.name} …")
                 if is_mov:
                     C.render_clip(clip, clock, out, self.fps, width, height, 8,
-                                  None, self.layout, self.shift_s)
+                                  None, self.layout, self.shift_s,
+                                  progress=on_progress,
+                                  should_stop=self.should_stop)
                 else:
                     C.bake_clip(clip, clock, out, self.fps, width, height, 8,
                                 None, self.layout, self.fit, self.crop_x,
                                 self.rotate, self.shift_s, self.crf,
-                                self.preset, self.audio_kbps)
+                                self.preset, self.audio_kbps,
+                                progress=on_progress,
+                                should_stop=self.should_stop)
                 ok += 1
                 self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
+            except C.RenderCancelled:
+                cancelled = True
+                self.log.emit("已取消，停止输出")
+                try:
+                    out.unlink(missing_ok=True)   # 清掉写了一半的文件
+                except Exception:
+                    pass
+                break
             except Exception as exc:  # 单段失败不中断
                 fail += 1
                 self.log.emit(f"失败 {clip.path.name}: {str(exc).splitlines()[0]}")
+            done_frames += per_total
+
+        self.progress.emit(100, "已取消" if cancelled else "全部完成")
         self.done.emit(ok, fail)
 
 
@@ -526,6 +575,22 @@ class HudEditor(QMainWindow):
             if slot == self._bake_checked:
                 self.btn_bake = b
             rv.addWidget(b)
+
+        self.prog = QProgressBar()
+        self.prog.setRange(0, 100)
+        self.prog.setTextVisible(True)
+        self.prog.setVisible(False)
+        rv.addWidget(self.prog)
+
+        self.lbl_prog = QLabel("")
+        self.lbl_prog.setWordWrap(True)
+        self.lbl_prog.setVisible(False)
+        rv.addWidget(self.lbl_prog)
+
+        self.btn_cancel = QPushButton("取消输出")
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.clicked.connect(self._cancel_bake)
+        rv.addWidget(self.btn_cancel)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -1146,6 +1211,9 @@ class HudEditor(QMainWindow):
     def _bake_checked(self) -> None:
         if not self.folder or not self.clips:
             return
+        if getattr(self, "worker", None) and self.worker.isRunning():
+            QMessageBox.information(self, "正在输出", "当前任务还没结束，请先取消或等待完成")
+            return
         picked = [self.clips[i] for i in range(self.list_clips.count())
                   if self.list_clips.item(i).checkState() == Qt.Checked]
         if not picked:
@@ -1159,14 +1227,49 @@ class HudEditor(QMainWindow):
                                  self.shift_s(), mode,
                                  int(self.spin_fps.value()),
                                  int(self.spin_crf.value()), self.out_preset(),
-                                 int(self.spin_audio.value()))
+                                 int(self.spin_audio.value()), kml=self.kml)
         self.worker.log.connect(self.log.append)
-        self.worker.done.connect(
-            lambda ok, fail: self.log.append(f"批量结束：成功 {ok}，失败 {fail}"))
+        self.worker.progress.connect(self._on_bake_progress)
+        self.worker.done.connect(self._on_bake_done)
+        self.prog.setValue(0)
+        self.prog.setVisible(True)
+        self.lbl_prog.setText("准备中…")
+        self.lbl_prog.setVisible(True)
+        self.btn_bake.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
+        self.btn_cancel.setVisible(True)
         self.worker.start()
         self.log.append(f"开始{'生成透明 MOV' if mode == 'mov' else '烧录'}"
                         f" {len(picked)} 段（{self.ratio}，"
                         f"{self.spin_fps.value()} fps）…")
+
+    def _on_bake_progress(self, pct: int, text: str) -> None:
+        self.prog.setValue(pct)
+        self.lbl_prog.setText(text)
+        self.prog.setFormat(f"{pct}%")
+
+    def _on_bake_done(self, ok: int, fail: int) -> None:
+        self.log.append(f"批量结束：成功 {ok}，失败 {fail}")
+        self.btn_bake.setEnabled(True)
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.setEnabled(True)
+        self.prog.setValue(100)
+        QTimer.singleShot(1500, self._hide_progress)
+
+    def _hide_progress(self) -> None:
+        w = getattr(self, "worker", None)
+        if w and w.isRunning():
+            return
+        self.prog.setVisible(False)
+        self.lbl_prog.setVisible(False)
+
+    def _cancel_bake(self) -> None:
+        w = getattr(self, "worker", None)
+        if w and w.isRunning():
+            w.cancel()
+            self.btn_cancel.setEnabled(False)
+            self.lbl_prog.setText("正在取消…")
+            self.log.append("已请求取消，正在停止渲染与编码…")
 
 
 def main() -> None:

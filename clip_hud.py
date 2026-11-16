@@ -303,8 +303,37 @@ class DashboardHud:
 
 # ─────────────────────── 视频输出 ───────────────────────
 
+class RenderCancelled(Exception):
+    """用户在批量输出过程中点了取消。"""
+
+
 def _ffmpeg() -> str:
     return R._ffmpeg_exe()
+
+
+def _run_ffmpeg(argv: list[str], should_stop=None) -> tuple[int, str]:
+    """运行 ffmpeg，支持中途取消；返回 (退出码, stderr)。"""
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=err)
+        try:
+            while True:
+                try:
+                    code = proc.wait(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    if should_stop and should_stop():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        raise RenderCancelled
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        err.seek(0)
+        return code, err.read().decode("utf-8", errors="ignore")
 
 
 def fit_chain(width: int, height: int, fit: str = "crop",
@@ -352,10 +381,13 @@ def _render_one(task: Tuple[int, int]) -> int:
 def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
                   fps: int, width: int, height: int, jobs: int,
                   style_path: Path | None, layout: dict | None = None,
-                  shift_s: float = 0.0) -> int:
+                  shift_s: float = 0.0, progress=None,
+                  should_stop=None) -> int:
     """把整段视频的 HUD 逐帧渲染成透明 PNG，返回帧数。
 
     shift_s：录像设备时钟校准值（秒），正数表示整体向后（更晚）平移。
+    progress：进度回调 progress(已渲染帧数, 总帧数)，用于界面进度条。
+    should_stop：返回 True 时中断渲染并抛出 RenderCancelled。
     """
     offset = (clip.start - clock.begin).total_seconds() + shift_s
     total = max(1, int(round(clip.duration * fps)))
@@ -363,21 +395,30 @@ def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
 
     if jobs > 1:
         count = 0
-        with ProcessPoolExecutor(
+        ex = ProcessPoolExecutor(
             max_workers=jobs, initializer=_init_worker,
             initargs=(str(clock.kml_path), clip.start.isoformat(), width, height,
                       str(frames_dir), str(style_path) if style_path else "",
                       layout, shift_s),
-        ) as ex:
+        )
+        try:
             for _ in ex.map(_render_one, [(f, fps) for f in range(total)],
                             chunksize=8):
                 count += 1
-                if count % 300 == 0:
-                    print(f"  {clip.path.name} {count}/{total}", flush=True)
+                if progress and (count % 10 == 0 or count == total):
+                    progress(count, total)
+                if should_stop and should_stop():
+                    raise RenderCancelled
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
     else:
         hud = DashboardHud(clock.kml_path, width, height, style_path, layout)
         for f in range(total):
             hud.frame(offset + f / fps).save(frames_dir / f"{f:05d}.png")
+            if progress and ((f + 1) % 10 == 0 or f + 1 == total):
+                progress(f + 1, total)
+            if should_stop and should_stop():
+                raise RenderCancelled
     return total
 
 
@@ -385,21 +426,20 @@ def render_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
                 fps: int, width: int, height: int, jobs: int,
                 style_path: Path | None,
                 layout: dict | None = None,
-                shift_s: float = 0.0) -> Path:
+                shift_s: float = 0.0, progress=None,
+                should_stop=None) -> Path:
     """输出透明背景的 PNG alpha MOV 叠加层。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
         render_frames(clip, clock, frames_dir, fps, width, height, jobs,
-                      style_path, layout, shift_s)
+                      style_path, layout, shift_s, progress, should_stop)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
+        code, err = _run_ffmpeg(
             [_ffmpeg(), "-y", "-framerate", str(fps),
              "-i", str(frames_dir / "%05d.png"), "-c:v", "png",
-             "-r", str(fps), str(out_path)],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg 合成失败: {out_path.name}\n{res.stderr[-2000:]}")
+             "-r", str(fps), str(out_path)], should_stop)
+        if code != 0:
+            raise RuntimeError(f"ffmpeg 合成失败: {out_path.name}\n{err[-2000:]}")
     return out_path
 
 
@@ -409,19 +449,20 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
               fit: str = "crop", crop_x: float = 0.5,
               rotate: int = 0, shift_s: float = 0.0,
               crf: int = 18, preset: str = "veryfast",
-              audio_kbps: int = 192) -> Path:
+              audio_kbps: int = 192, progress=None,
+              should_stop=None) -> Path:
     """把 HUD 直接烧录进原片，输出带声音的完整新视频（H.264/AAC）。"""
     with tempfile.TemporaryDirectory() as td:
         frames_dir = Path(td)
         render_frames(clip, clock, frames_dir, fps, width, height, jobs,
-                      style_path, layout, shift_s)
+                      style_path, layout, shift_s, progress, should_stop)
 
         # 画面适配：裁切（默认居中）或完整画面 + 模糊底
         base = (f"[0:v]{fit_chain(width, height, fit, crop_x, rotate)}[b];"
                 f"[b][1:v]overlay=0:0:format=auto[v]")
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
+        code, err = _run_ffmpeg(
             [_ffmpeg(), "-y", "-i", str(clip.path),
              "-framerate", str(fps), "-i", str(frames_dir / "%05d.png"),
              "-filter_complex", base,
@@ -430,11 +471,9 @@ def bake_clip(clip: ClipInfo, clock: TrackClock, out_path: Path,
              "-pix_fmt", "yuv420p", "-r", str(fps),
              "-c:a", "aac", "-b:a", f"{int(audio_kbps)}k",
              "-t", f"{clip.duration:.3f}",
-             "-movflags", "+faststart", str(out_path)],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-        )
-        if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg 烧录失败: {out_path.name}\n{res.stderr[-2000:]}")
+             "-movflags", "+faststart", str(out_path)], should_stop)
+        if code != 0:
+            raise RuntimeError(f"ffmpeg 烧录失败: {out_path.name}\n{err[-2000:]}")
     return out_path
 
 
