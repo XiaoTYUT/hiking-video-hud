@@ -361,7 +361,7 @@ class HudEditor(QMainWindow):
         lv.addWidget(self.cmb_recent)
         self.btn_folder = QPushButton("选择素材目录…")
         self.btn_folder.clicked.connect(self._pick_folder)
-        self.btn_kml = QPushButton("选择 KML 轨迹…")
+        self.btn_kml = QPushButton("更换 KML 轨迹…")
         self.btn_kml.clicked.connect(self._pick_kml)
         self.lbl_kml = QLabel("未选择")
         self.lbl_kml.setWordWrap(True)
@@ -825,11 +825,27 @@ class HudEditor(QMainWindow):
         self.log.append(f"已选择 KML：{kml.name}")
 
     def _open_track_map(self) -> None:
-        """整条轨迹地图：缩放查看，按住 Shift 显示各点到达时间。"""
+        """打开轨迹地图；工程已有 KML 时直接打开，不再重复选择。"""
+        if not self.kml and self.folder:
+            found = sorted(self.folder.glob("*.kml"))
+            if found:
+                self.kml = found[0]
+                self.lbl_kml.setText(f"KML：{self.kml.name}")
         if not self.kml:
-            QMessageBox.information(self, "提示", "请先选择 KML 轨迹")
+            path, _ = QFileDialog.getOpenFileName(
+                self, "查看轨迹地图 — 选择 KML 轨迹",
+                str(self._kml_start_dir()), "KML 轨迹 (*.kml)")
+            if not path:
+                return
+            self.kml = Path(path)
+            self.lbl_kml.setText(f"KML：{self.kml.name}")
+        try:
+            dlg = TrackMapDialog(self.kml, self)
+        except Exception as exc:  # 打开失败给出提示，不影响编辑器
+            QMessageBox.warning(self, "地图打开失败", f"{exc}")
             return
-        TrackMapDialog(self.kml, self).exec_()
+        self.log.append(f"打开轨迹地图：{self.kml.name}")
+        dlg.exec_()
 
     def load_folder(self, folder: Path, kml: Path | None = None) -> None:
         self.folder = folder

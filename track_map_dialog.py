@@ -11,7 +11,8 @@ from datetime import timedelta
 from io import BytesIO
 from pathlib import Path
 
-from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import (QObject, QPointF, QRunnable, QRectF, Qt, QThreadPool,
+                          QTimer, pyqtSignal)
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter,
                          QPainterPath, QPen, QPixmap, QTransform)
 from PyQt5.QtWidgets import (QDialog, QGraphicsEllipseItem, QGraphicsItem,
@@ -26,6 +27,31 @@ TILE_PX = 256
 MAX_TILES = 64       # 单次刷新瓦片预算，超出时降低底图级别
 LABEL_GAP = 74       # 时间标签最小屏幕间距（px）
 MAX_LABELS = 160
+
+
+class _TileSignals(QObject):
+    loaded = pyqtSignal(int, int, int, bytes)
+
+
+class _TileJob(QRunnable):
+    """后台下载单个瓦片，避免地图窗口打开时卡住界面。"""
+
+    def __init__(self, z: int, tx: int, ty: int):
+        super().__init__()
+        self.z, self.tx, self.ty = z, tx, ty
+
+    def run(self) -> None:
+        img = _fetch_tile(self.z, self.tx, self.ty)
+        if img is None:
+            return
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        _TILE_SIGNALS.loaded.emit(self.z, self.tx, self.ty, buf.getvalue())
+
+
+_TILE_SIGNALS = _TileSignals()
+_TILE_POOL = QThreadPool()
+_TILE_POOL.setMaxThreadCount(6)
 
 
 class TimeTag(QGraphicsItem):
@@ -115,6 +141,9 @@ class TrackMapDialog(QDialog):
         self._fitted = False
         self._m_min, self._m_max = 0.05, 8.0
         self._tile_items: dict[tuple[int, int, int], QGraphicsPixmapItem] = {}
+        self._pending_tiles: set[tuple[int, int, int]] = set()
+        self._tile_z = -1
+        _TILE_SIGNALS.loaded.connect(self._on_tile_loaded)
 
         self._tile_timer = QTimer(self)
         self._tile_timer.setSingleShot(True)
@@ -231,7 +260,7 @@ class TrackMapDialog(QDialog):
         self._m_min = 0.05
         self._m_max = max(6.0, 2.0 ** (18 - self._z_fit))
         self._fitted = True
-        self.schedule_tiles(0)
+        self.schedule_tiles(150)
 
     # ── 缩放与瓦片 ──
     def _zoom_by(self, factor: float) -> None:
@@ -260,7 +289,7 @@ class TrackMapDialog(QDialog):
         if m <= 0:
             return
         vis = self.view.mapToScene(self.view.viewport().rect()).boundingRect()
-        z = self._z_fit + int(math.floor(math.log2(max(m, 1e-9))))
+        z = self._z_fit + int(math.ceil(math.log2(max(m, 1e-9))))
         z = max(3, min(18, z))
 
         while True:
@@ -280,30 +309,36 @@ class TrackMapDialog(QDialog):
         if tx1 < tx0 or ty1 < ty0:
             return
 
-        for key, item in list(self._tile_items.items()):
-            if key[0] != z:
-                self.scene.removeItem(item)
-                del self._tile_items[key]
+        if z != self._tile_z:
+            self._tile_z = z
+            for key, item in list(self._tile_items.items()):
+                if key[0] != z:
+                    self.scene.removeItem(item)
+                    del self._tile_items[key]
+            self._pending_tiles = {k for k in self._pending_tiles if k[0] == z}
 
-        scale = 2.0 ** (self._z_fit - z)
         for tx in range(tx0, tx1 + 1):
             for ty in range(ty0, ty1 + 1):
                 key = (z, tx, ty)
-                if key in self._tile_items:
+                if key in self._tile_items or key in self._pending_tiles:
                     continue
-                tile = _fetch_tile(z, tx, ty)
-                if tile is None:
-                    continue
-                buf = BytesIO()
-                tile.save(buf, format="PNG")
-                pix = QPixmap()
-                pix.loadFromData(buf.getvalue(), "PNG")
-                item = QGraphicsPixmapItem(pix)
-                item.setTransform(QTransform().scale(scale, scale))
-                item.setPos(tx * TILE_PX * scale, ty * TILE_PX * scale)
-                item.setZValue(-1)
-                self.scene.addItem(item)
-                self._tile_items[key] = item
+                self._pending_tiles.add(key)
+                _TILE_POOL.start(_TileJob(z, tx, ty))
+
+    def _on_tile_loaded(self, z: int, tx: int, ty: int, data: bytes) -> None:
+        self._pending_tiles.discard((z, tx, ty))
+        if z != self._tile_z:
+            return
+        pix = QPixmap()
+        if not pix.loadFromData(data, "PNG"):
+            return
+        scale = 2.0 ** (self._z_fit - z)
+        item = QGraphicsPixmapItem(pix)
+        item.setTransform(QTransform().scale(scale, scale))
+        item.setPos(tx * TILE_PX * scale, ty * TILE_PX * scale)
+        item.setZValue(-1)
+        self.scene.addItem(item)
+        self._tile_items[(z, tx, ty)] = item
 
     # ── Shift 时间标签 ──
     def set_time_labels(self, on: bool) -> None:
