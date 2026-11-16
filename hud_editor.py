@@ -54,6 +54,8 @@ HR_MODEL_KEYS = HS.HR_MODEL_KEYS
 # 短视频仪表盘工程文件：记录素材目录、片段勾选与各画幅的仪表盘设计
 PROJECT_SUFFIX = ".hudproj"
 LAST_PROJECT_PATH = HS.STYLE_DEFAULTS_PATH.with_name("hud_editor_last.json")
+# 全局最近工程列表（用户目录 %APPDATA%\KmlPath），完整仪表盘也读同一份
+RECENT_PATH = HS.STYLE_DEFAULTS_PATH.with_name("recent_projects.json")
 
 
 class HudCanvas(QWidget):
@@ -352,8 +354,14 @@ class HudEditor(QMainWindow):
             b.clicked.connect(slot)
             proj_row.addWidget(b)
         lv.addLayout(proj_row)
+        self.cmb_recent = QComboBox()
+        self.cmb_recent.setToolTip("历史工程（全局记录，存于用户目录）")
+        self.cmb_recent.activated.connect(self._open_recent)
+        lv.addWidget(self.cmb_recent)
         self.btn_folder = QPushButton("选择素材目录…")
         self.btn_folder.clicked.connect(self._pick_folder)
+        self.btn_kml = QPushButton("选择 KML 轨迹…")
+        self.btn_kml.clicked.connect(self._pick_kml)
         self.lbl_kml = QLabel("未选择")
         self.lbl_kml.setWordWrap(True)
         self.lbl_kml.setStyleSheet("color:#8b96a6;font-size:12px")
@@ -368,8 +376,9 @@ class HudEditor(QMainWindow):
         row.addWidget(btn_all)
         row.addWidget(btn_none)
         lv.addWidget(self.btn_folder)
+        lv.addWidget(self.btn_kml)
         lv.addWidget(self.lbl_kml)
-        lv.addWidget(QLabel("片段（勾选批量输出 · 双击试看）"))
+        lv.addWidget(QLabel("片段（勾选输出 · 双击试看）"))
         lv.addWidget(self.list_clips, 1)
         lv.addLayout(row)
 
@@ -522,6 +531,7 @@ class HudEditor(QMainWindow):
         lay.addWidget(self.canvas, 1)
         lay.addWidget(right)
         self._switch_mode(self.cmb_mode.currentIndex())
+        self._refresh_recent()
 
     # ───────── 工程 ─────────
     def _project_data(self) -> dict:
@@ -608,6 +618,27 @@ class HudEditor(QMainWindow):
         self.log.append(f"已打开工程：{self.project_path or ''}")
 
     def _new_project(self) -> None:
+        """新建工程：先选 KML 轨迹，再以 KML 所在目录作为素材目录。"""
+        start = self._kml_start_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "新建工程 — 选择 KML 轨迹", str(start), "KML 轨迹 (*.kml)")
+        if not path:
+            return
+        kml = Path(path)
+        self._reset_project()
+        self.load_folder(kml.parent, kml)
+        self._update_title()
+        self.log.append(f"已新建工程（KML：{kml.name}）")
+
+    def _kml_start_dir(self) -> Path:
+        if self.kml:
+            return self.kml.parent
+        if self.folder:
+            return self.folder
+        recent = self._recent_paths()
+        return Path(recent[0]).parent if recent else Path.home()
+
+    def _reset_project(self) -> None:
         self.folder = None
         self.kml = None
         self.clips = []
@@ -635,24 +666,27 @@ class HudEditor(QMainWindow):
         self._set_shift(0.0)
         self.lbl_kml.setText("未选择")
         self.project_path = None
-        self._update_title()
-        self.log.append("已新建工程")
 
     def _open_project(self) -> None:
+        start = (self.project_path.parent if self.project_path
+                 else (self.folder or Path.home()))
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开仪表盘工程", str(self.folder or Path.home()),
+            self, "打开仪表盘工程", str(start),
             f"仪表盘工程 (*{PROJECT_SUFFIX});;JSON (*.json)")
-        if not path:
-            return
+        if path:
+            self._load_project(Path(path))
+
+    def _load_project(self, path: Path) -> None:
         try:
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             QMessageBox.warning(self, "打开失败", f"工程文件读取失败：\n{exc}")
             return
-        self.project_path = Path(path)
+        self.project_path = path
         self._apply_project(data)
-        self._remember(Path(path))
+        self._remember(path)
         self._update_title()
+        self.cmb_recent.setCurrentIndex(0)
 
     def _save_project(self) -> None:
         if not self.folder:
@@ -700,6 +734,46 @@ class HudEditor(QMainWindow):
                 encoding="utf-8")
         except OSError:
             pass
+        self._push_recent(path)
+
+    # ───────── 全局历史工程 ─────────
+    def _recent_paths(self) -> list[str]:
+        try:
+            data = json.loads(RECENT_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        items = data.get("projects", []) if isinstance(data, dict) else data
+        return [str(p) for p in (items or []) if Path(p).is_file()]
+
+    def _push_recent(self, path: Path) -> None:
+        items = [str(path)] + [p for p in self._recent_paths()
+                               if p != str(path)]
+        try:
+            RECENT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            RECENT_PATH.write_text(
+                json.dumps({"projects": items[:12]}, ensure_ascii=False,
+                           indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        self._refresh_recent()
+
+    def _refresh_recent(self) -> None:
+        self.cmb_recent.blockSignals(True)
+        self.cmb_recent.clear()
+        self.cmb_recent.addItem("最近工程…")
+        for p in self._recent_paths():
+            self.cmb_recent.addItem(Path(p).name, p)
+            self.cmb_recent.setItemData(self.cmb_recent.count() - 1, p,
+                                        Qt.ToolTipRole)
+        self.cmb_recent.setCurrentIndex(0)
+        self.cmb_recent.blockSignals(False)
+
+    def _open_recent(self, idx: int) -> None:
+        if idx <= 0:
+            return
+        path = self.cmb_recent.itemData(idx)
+        if path:
+            self._load_project(Path(path))
 
     def _update_title(self) -> None:
         name = (self.project_path.stem if self.project_path
@@ -730,12 +804,33 @@ class HudEditor(QMainWindow):
             self.load_folder(Path(d))
             self._update_title()
 
-    def load_folder(self, folder: Path) -> None:
-        self.folder = folder
-        self.kml = next(folder.glob("*.kml"), None)
-        if not self.kml:
-            QMessageBox.warning(self, "缺少 KML", "目录内没有 .kml 轨迹文件")
+    def _pick_kml(self) -> None:
+        """单独更换 KML 轨迹（素材目录不变，仍扫描原目录内视频）。"""
+        start = self._kml_start_dir()
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 KML 轨迹", str(start), "KML 轨迹 (*.kml)")
+        if not path:
             return
+        kml = Path(path)
+        folder = self.folder or kml.parent
+        self.project_path = None
+        self._set_shift(0.0)
+        self.load_folder(folder, kml)
+        self._update_title()
+        self.log.append(f"已选择 KML：{kml.name}")
+
+    def load_folder(self, folder: Path, kml: Path | None = None) -> None:
+        self.folder = folder
+        self.kml = kml or next(folder.glob("*.kml"), None)
+        if not self.kml:
+            chosen, _ = QFileDialog.getOpenFileName(
+                self, f"{folder.name} 内没有 KML，请选择轨迹文件",
+                str(folder), "KML 轨迹 (*.kml)")
+            if not chosen:
+                QMessageBox.warning(self, "缺少 KML",
+                                    "未选择 KML 轨迹，无法对齐仪表盘数据")
+                return
+            self.kml = Path(chosen)
         self.lbl_kml.setText(f"KML：{self.kml.name}")
         self.clips = C.scan_clips(folder)
         self.list_clips.clear()
