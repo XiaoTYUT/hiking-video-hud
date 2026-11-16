@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
 
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
+from track_map_dialog import TrackMapDialog
 import clip_hud as C
 import hud_style as HS
 import renderer as R
@@ -377,6 +378,10 @@ class HudEditor(QMainWindow):
         row.addWidget(btn_none)
         lv.addWidget(self.btn_folder)
         lv.addWidget(self.btn_kml)
+        self.btn_track_map = QPushButton("查看轨迹地图…")
+        self.btn_track_map.setToolTip("整条轨迹地图：滚轮缩放，按住 Shift 看各点到达时间")
+        self.btn_track_map.clicked.connect(self._open_track_map)
+        lv.addWidget(self.btn_track_map)
         lv.addWidget(self.lbl_kml)
         lv.addWidget(QLabel("片段（勾选输出 · 双击试看）"))
         lv.addWidget(self.list_clips, 1)
@@ -818,6 +823,13 @@ class HudEditor(QMainWindow):
         self.load_folder(folder, kml)
         self._update_title()
         self.log.append(f"已选择 KML：{kml.name}")
+
+    def _open_track_map(self) -> None:
+        """整条轨迹地图：缩放查看，按住 Shift 显示各点到达时间。"""
+        if not self.kml:
+            QMessageBox.information(self, "提示", "请先选择 KML 轨迹")
+            return
+        TrackMapDialog(self.kml, self).exec_()
 
     def load_folder(self, folder: Path, kml: Path | None = None) -> None:
         self.folder = folder
