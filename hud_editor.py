@@ -16,7 +16,7 @@ from PIL import Image
 from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
-                             QDoubleSpinBox, QFileDialog, QGridLayout,
+                             QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
                              QGroupBox, QHBoxLayout, QInputDialog, QLabel,
                              QListWidget, QListWidgetItem, QMainWindow,
                              QMessageBox, QPushButton, QScrollArea, QSlider,
@@ -447,31 +447,11 @@ class HudEditor(QMainWindow):
             gv.addLayout(grid)
             bv.addWidget(gb)
 
-        # 关键节点：与完整仪表盘同一套轨迹配置（字号 / 颜色在“样式”页）
-        gb = QGroupBox("关键节点")
-        nv = QVBoxLayout(gb)
-        self.list_nodes = QListWidget()
-        self.list_nodes.setFixedHeight(92)
-        self.list_nodes.itemDoubleClicked.connect(lambda *_: self._rename_node())
-        nv.addWidget(self.list_nodes)
-        nrow = QHBoxLayout()
-        for text, slot in (("添加当前点", self._add_node),
-                           ("重命名", self._rename_node),
-                           ("删除", self._delete_node)):
-            b = QPushButton(text)
-            b.clicked.connect(slot)
-            nrow.addWidget(b)
-        nv.addLayout(nrow)
-        hint = QLabel("在当前片段中间帧位置添加标注点，与完整仪表盘共用同一份节点配置")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color:#8b96a6;font-size:11px")
-        nv.addWidget(hint)
-        bv.addWidget(gb)
         bv.addStretch(1)
         scroll.setWidget(box)
         self.tabs = QTabWidget()
         self.tabs.addTab(scroll, "布局")
-        self.tabs.addTab(self._build_style_tab(), "样式")
+        self.tabs.addTab(self._build_style_tab(), "外观与仪表配置")
         rv.addWidget(self.tabs, 1)
 
         for btn, slot in (("刷新预览", self._render_preview),
@@ -923,19 +903,61 @@ class HudEditor(QMainWindow):
         HS.merge_style(cfg)
 
     # ── 样式（与横屏工程一致的配置项）──
-    def _build_style_tab(self) -> QScrollArea:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        box = QWidget()
-        bv = QVBoxLayout(box)
+    def _build_style_tab(self) -> QWidget:
+        """外观与仪表配置：与完整仪表盘的“外观与标注设置”同结构。
 
-        gb = QGroupBox("数据面板字段")
+        页签与分组名称、配置项完全一致（数据面板：面板与背景 / 坡度仪 /
+        海拔图 & 进度环；轨迹与标注：轨迹 / 关键节点），控件全部由
+        hud_style.STYLE_GROUPS 生成，两条仪表盘共用这一份定义。
+        地图导航只属于完整视频，短视频叠加层不画地图，故不设该页。
+        """
+        def scroll_page():
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setFrameShape(QFrame.NoFrame)
+            inner = QWidget()
+            lay = QVBoxLayout(inner)
+            lay.setContentsMargins(8, 8, 8, 8)
+            lay.setSpacing(10)
+            lay.setAlignment(Qt.AlignTop)
+            sc.setWidget(inner)
+            return sc, lay
+
+        def add_group(lay: QVBoxLayout, title: str) -> None:
+            items = next(v for t, v in HS.STYLE_GROUPS if t == title)
+            gb = QGroupBox(title)
+            g = QGridLayout(gb)
+            for row, item in enumerate(items):
+                attr, label, kind = item[0], item[1], item[2]
+                if kind == "num":
+                    self._add_spin(g, row, label, attr, *item[3:])
+                elif kind == "color":
+                    self._add_color(g, row, label, attr)
+                elif kind == "combo":
+                    self._add_combo(g, row, label, attr, item[3])
+            lay.addWidget(gb)
+
+        root = QTabWidget()
+
+        # 数据面板：与完整仪表盘相同的三个子页
+        panel_tabs = QTabWidget()
+        p1, l1 = scroll_page()
+        p2, l2 = scroll_page()
+        p3, l3 = scroll_page()
+        panel_tabs.addTab(p1, "面板与背景")
+        panel_tabs.addTab(p2, "坡度仪")
+        panel_tabs.addTab(p3, "海拔图 & 进度环")
+        root.addTab(panel_tabs, "数据面板")
+
+        # 面板与背景：数据项显示 + 背景
+        gb = QGroupBox("数据项显示")
         g = QGridLayout(gb)
         for i, name in enumerate(PANEL_FIELD_NAMES):
             chk = QCheckBox(name)
             chk.toggled.connect(self._on_fields_changed)
             g.addWidget(chk, i // 2, i % 2)
             self.field_checks[name] = chk
+        l1.addWidget(gb)
 
         def refresh_fields() -> None:
             if not self.hud:
@@ -947,29 +969,48 @@ class HudEditor(QMainWindow):
                 chk.blockSignals(False)
 
         self._refreshers.append(refresh_fields)
-        bv.addWidget(gb)
+        add_group(l1, "面板背景")
 
-        # 其余分组全部由 hud_style.STYLE_GROUPS 生成，与完整仪表盘共用定义
-        for title, items in HS.STYLE_GROUPS:
-            gb = QGroupBox(title)
-            g = QGridLayout(gb)
-            for row, item in enumerate(items):
-                attr, label, kind = item[0], item[1], item[2]
-                if kind == "num":
-                    self._add_spin(g, row, label, attr, *item[3:])
-                elif kind == "color":
-                    self._add_color(g, row, label, attr)
-                elif kind == "combo":
-                    self._add_combo(g, row, label, attr, item[3])
-            bv.addWidget(gb)
+        # 坡度仪
+        add_group(l2, "动态坡度仪")
+
+        # 海拔图 & 进度环（心率卡与完整仪表盘一样放在这一页）
+        add_group(l3, "海拔一览图")
+        add_group(l3, "进度环")
+        add_group(l3, "心率卡")
+        add_group(l3, "心率卡外观")
+
+        # 轨迹与标注：轨迹 + 关键节点
+        p4, l4 = scroll_page()
+        root.addTab(p4, "轨迹与标注")
+        add_group(l4, "轨迹")
+
+        gb = QGroupBox("关键节点")
+        nv = QVBoxLayout(gb)
+        self.list_nodes = QListWidget()
+        self.list_nodes.setFixedHeight(92)
+        self.list_nodes.itemDoubleClicked.connect(lambda *_: self._rename_node())
+        nv.addWidget(self.list_nodes)
+        nrow = QHBoxLayout()
+        for text, slot in (("添加当前点", self._add_node),
+                           ("重命名", self._rename_node),
+                           ("删除", self._delete_node)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            nrow.addWidget(b)
+        nv.addLayout(nrow)
+        hint = QLabel("在当前片段中间帧位置添加标注点，与完整仪表盘共用同一份节点配置")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8b96a6;font-size:11px")
+        nv.addWidget(hint)
+        l4.addWidget(gb)
 
         btn_sync = QPushButton("保存为全局样式（完整仪表盘同步生效）")
         btn_sync.clicked.connect(self._save_global_style)
-        bv.addWidget(btn_sync)
+        l4.addWidget(btn_sync)
 
-        bv.addStretch(1)
-        scroll.setWidget(box)
-        return scroll
+        l4.addStretch(1)
+        return root
 
     def _save_global_style(self) -> None:
         """把当前外观参数与关键节点写进共享样式，完整仪表盘同步生效。"""

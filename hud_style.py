@@ -24,7 +24,7 @@ PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里�
 #   color  → 无
 #   combo  → 可选项列表
 STYLE_GROUPS = [
-    ("数据面板外观", [
+    ("面板背景", [
         ("panel_bg_w", "背景宽度", "num", 100, 1400, 10, 0),
         ("panel_bg_pad", "背景外扩", "num", 0, 200, 1, 0),
         ("panel_bg_alpha_pct", "背景不透明度", "num", 0, 100, 1, 0),
@@ -39,7 +39,7 @@ STYLE_GROUPS = [
         ("end_color", "终点", "color"),
         ("node_color", "节点", "color"),
     ]),
-    ("坡度仪", [
+    ("动态坡度仪", [
         ("gauge_style", "样式", "combo", ["arc", "card", "profile"]),
         ("gauge_label_size", "标签字号", "num", 6, 90, 1, 1),
         ("gauge_value_size", "数值字号", "num", 6, 120, 1, 1),
@@ -54,7 +54,7 @@ STYLE_GROUPS = [
         ("progress_ring_style", "样式", "combo", ["circle", "capsule"]),
         ("ring_progress_color", "进度色", "color"),
     ]),
-    ("海拔剖面文字", [
+    ("海拔一览图", [
         ("elev_title_scale", "标题倍率", "num", 0.5, 3, 0.05, 2),
         ("elev_stat_scale", "统计倍率", "num", 0.5, 3, 0.05, 2),
         ("elev_axis_scale", "刻度倍率", "num", 0.5, 3, 0.05, 2),
@@ -67,6 +67,8 @@ STYLE_GROUPS = [
         ("hr_tau_up", "心率上升常数", "num", 1, 300, 1, 0),
         ("hr_tau_down", "心率下降常数", "num", 1, 300, 1, 0),
         ("hr_alt_k", "海拔修正", "num", -2, 10, 0.1, 2),
+    ]),
+    ("心率卡外观", [
         ("hr_card_bg_color", "卡片底色", "color"),
         ("hr_card_bg_alpha", "底色不透明度", "num", 0, 100, 1, 0),
         ("hr_card_border_color", "边框色", "color"),
