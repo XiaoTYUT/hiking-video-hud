@@ -15,14 +15,15 @@ from pathlib import Path
 from PIL import Image
 from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen
-from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox,
+from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QHBoxLayout,
-                             QInputDialog, QLabel, QListWidget,
+                             QLabel, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox,
                              QPushButton, QSlider, QTextEdit, QVBoxLayout,
                              QWidget)
 
 from appearance_dialog import AppearanceDialog
+from node_editor import NodeEditorDialog
 import clip_hud as C
 import hud_style as HS
 import renderer as R
@@ -771,21 +772,15 @@ class HudEditor(QMainWindow):
         """共享窗口改动后：重画预览并把外观同步进共享样式。"""
         self._schedule()
 
-    def add_key_node(self) -> bool:
-        """共享窗口的「添加当前点」：在当前片段中间帧位置加关键节点。"""
-        point = self._clip_track_point()
-        if point is None:
+    def open_node_editor(self) -> None:
+        """共享窗口的「编辑节点…」：与完整仪表盘同一个地图选点编辑器。"""
+        if self.hud is None:
             QMessageBox.information(self, "提示", "请先选择素材目录和片段")
-            return False
-        name, ok = QInputDialog.getText(
-            self, "添加关键节点", "节点名称：",
-            text=f"节点 {len(self.hud.r.key_nodes) + 1}")
-        if not ok or not name.strip():
-            return False
-        self.hud.r.key_nodes = list(self.hud.r.key_nodes) + [
-            (name.strip(), point[0], point[1])]
-        self._schedule()
-        return True
+            return
+        dlg = NodeEditorDialog(self.hud.r, self)
+        if dlg.exec_() == QDialog.Accepted:
+            self.hud.r.key_nodes = dlg.result_nodes()
+            self._schedule()
 
     def _open_appearance(self) -> None:
         if self.hud is None:
@@ -798,22 +793,6 @@ class HudEditor(QMainWindow):
         self.appearance_dlg.show()
         self.appearance_dlg.raise_()
         self.appearance_dlg.activateWindow()
-
-    def _clip_track_point(self) -> tuple[float, float] | None:
-        """当前片段中间帧对应的轨迹坐标（用于添加关键节点）。"""
-        if not self.hud or not self.clips:
-            return None
-        row = self.list_clips.currentRow()
-        if row < 0 or row >= len(self.clips):
-            return None
-        offset = (self.clips[row].start
-                  - self.hud.clock.begin).total_seconds() + self.clip_mid \
-            + self.shift_s()
-        idx, _, _ = self.hud.clock.sample(offset)
-        idx = max(0, min(len(self.hud.r.points) - 1, int(round(idx))))
-        lon, lat = self.hud.r.points[idx][0], self.hud.r.points[idx][1]
-        return float(lon), float(lat)
-
 
     def _sync_shared_style(self) -> None:
         """把外观 + 关键节点写进共享样式，完整仪表盘随后读取即同步。"""

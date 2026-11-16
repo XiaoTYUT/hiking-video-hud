@@ -6,8 +6,8 @@ hud_editor.HudEditor）实现下面几个钩子即可：
     get_renderer()               当前 Renderer（可能为 None）
     on_appearance_change(attr)   某个外观属性改完后回调（标脏 / 刷新画布）
     get_kml_name()               当前 KML 文件名（可选）
-    add_key_node()               在当前片段位置添加关键节点（可选）
-    open_node_editor()           打开完整仪表盘的关键节点编辑器（可选）
+    open_node_editor()           打开地图选点的关键节点编辑器（两种仪表盘都有）
+    add_key_node()               没有地图编辑器时的兜底添加方式（可选）
     extra_options(page, layout)  追加宿主专属项（可选）
 
 配置项全部来自 hud_style.STYLE_GROUPS；尺寸与地图导航项定义在本文件，
@@ -314,14 +314,15 @@ class AppearanceDialog(QDialog):
         self.list_nodes.itemDoubleClicked.connect(lambda *_: self._rename_node())
         v.addWidget(self.list_nodes)
         row = QHBoxLayout()
-        if callable(getattr(self.host, "add_key_node", None)):
-            b = QPushButton("添加当前点")
-            b.clicked.connect(self._add_node)
-            row.addWidget(b)
-        if callable(getattr(self.host, "open_node_editor", None)
-                    or getattr(self.host, "_open_node_editor", None)):
+        editor = (getattr(self.host, "open_node_editor", None)
+                  or getattr(self.host, "_open_node_editor", None))
+        if callable(editor):
             b = QPushButton("编辑节点…")
             b.clicked.connect(self._edit_nodes)
+            row.addWidget(b)
+        elif callable(getattr(self.host, "add_key_node", None)):
+            b = QPushButton("添加当前点")
+            b.clicked.connect(self._add_node)
             row.addWidget(b)
         for text, slot in (("重命名", self._rename_node),
                            ("删除", self._delete_node)):
@@ -329,7 +330,8 @@ class AppearanceDialog(QDialog):
             b.clicked.connect(slot)
             row.addWidget(b)
         v.addLayout(row)
-        hint = QLabel("与另一种仪表盘共用同一份节点配置（按 KML 分开保存）")
+        hint = QLabel("「编辑节点…」打开地图，右键点击轨迹选点添加、左键点击节点删除；"
+                      "与另一种仪表盘共用同一份节点配置（按 KML 分开保存）")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8b96a6;font-size:11px")
         v.addWidget(hint)
