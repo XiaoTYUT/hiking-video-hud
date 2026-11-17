@@ -725,24 +725,65 @@ class HudEditor(QMainWindow):
         self.canvas.reset()
         if getattr(self, "appearance_dlg", None) is not None:
             self.appearance_dlg.refresh_from_renderer()
+        # 新建工程沿用「上一次短视频仪表盘」的配置（画幅/各画幅布局/输出设置），
+        # 没有存档时退回默认布局
+        self._apply_short_defaults(HS.load_dashboard_defaults("short"))
+        self._set_shift(0.0)
+        self.lbl_kml.setText("未选择")
+        self.project_path = None
+
+    def _apply_short_defaults(self, d: dict) -> None:
+        """把上次短视频仪表盘的参数套回控件与各画幅布局。"""
+        layouts = d.get("layouts") or {}
         self.layouts = {"16:9": {}, "9:16": dict(C.LAYOUT_9X16)}
-        self.ratio, self.fit, self.crop_x, self.rotate = "9:16", "crop", 0.5, 90
-        for wdg, val in ((self.cmb_ratio, "9:16"), (self.cmb_fit, "铺满裁切"),
-                         (self.cmb_rotate, "90°")):
+        for key, val in layouts.items():
+            if key in self.layouts and isinstance(val, dict):
+                self.layouts[key] = val
+        ratio = d.get("ratio", "9:16")
+        self.ratio = ratio if ratio in self.layouts else "9:16"
+        self.fit = d.get("fit", "crop")
+        self.crop_x = float(d.get("crop_x", 0.5))
+        self.rotate = int(d.get("rotate", 90))
+        for wdg, val in ((self.cmb_ratio, self.ratio),
+                         (self.cmb_fit,
+                          "完整画面(模糊底)" if self.fit == "blur" else "铺满裁切"),
+                         (self.cmb_rotate, f"{self.rotate}°")):
             wdg.blockSignals(True)
             wdg.setCurrentText(val)
             wdg.blockSignals(False)
         self.sld_crop.blockSignals(True)
-        self.sld_crop.setValue(50)
+        self.sld_crop.setValue(int(self.crop_x * 100))
         self.sld_crop.blockSignals(False)
-        self.cmb_mode.setCurrentIndex(0)
-        self.spin_fps.setValue(30)
-        self.spin_crf.setValue(18)
-        self.cmb_preset.setCurrentIndex(0)
-        self.spin_audio.setValue(192)
-        self._set_shift(0.0)
-        self.lbl_kml.setText("未选择")
-        self.project_path = None
+        self.sld_crop.setEnabled(self.fit == "crop")
+        self.cmb_mode.setCurrentIndex(1 if d.get("out_mode") == "mov" else 0)
+        self.spin_fps.setValue(int(d.get("fps", 30)))
+        self.spin_crf.setValue(int(d.get("crf", 18)))
+        self.cmb_preset.setCurrentIndex(
+            {"veryfast": 0, "medium": 1, "slow": 2}.get(
+                d.get("preset", "veryfast"), 0))
+        self.spin_audio.setValue(int(d.get("audio_kbps", 192)))
+
+    def _short_defaults_data(self) -> dict:
+        """当前短视频仪表盘可复用的配置：画幅设置 + 各画幅布局。"""
+        self._capture_layout()
+        return {
+            "ratio": self.ratio,
+            "fit": self.fit,
+            "crop_x": self.crop_x,
+            "rotate": self.rotate,
+            "out_mode": self.out_mode,
+            "fps": int(self.spin_fps.value()),
+            "crf": int(self.spin_crf.value()),
+            "preset": self.out_preset(),
+            "audio_kbps": int(self.spin_audio.value()),
+            "layouts": self.layouts,
+        }
+
+    def _save_short_defaults(self) -> None:
+        """存一份「上一次短视频仪表盘配置」，新建工程时直接沿用。"""
+        if self.hud is None:
+            return
+        HS.save_dashboard_defaults("short", self._short_defaults_data())
 
     def _open_project(self) -> None:
         start = (self.project_path.parent if self.project_path
@@ -786,6 +827,7 @@ class HudEditor(QMainWindow):
         self._remember(path)
         self._update_title()
         self.log.append(f"已保存工程：{path}")
+        self._save_short_defaults()
 
     def _restore_last_project(self) -> None:
         try:
@@ -870,6 +912,7 @@ class HudEditor(QMainWindow):
                 self._remember(self.project_path)
             except OSError:
                 pass
+            self._save_short_defaults()
         super().closeEvent(ev)
 
     # ───────── 素材 ─────────
@@ -1103,6 +1146,8 @@ class HudEditor(QMainWindow):
         cfg = HS.capture_style(self.hud.r)
         cfg["key_nodes_kml"] = self.kml.name
         HS.merge_style(cfg)
+        # 同时更新「上一次短视频仪表盘配置」，新建短工程时直接沿用
+        self._save_short_defaults()
 
     def _switch_mode(self, idx: int) -> None:
         """切换输出方式：透明 MOV 隐藏画质项（PNG 无损），烧录版显示。"""

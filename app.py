@@ -2486,6 +2486,8 @@ class MainWindow(QMainWindow):
         if self.current_kml_path:
             cfg["key_nodes_kml"] = self.current_kml_path.name
         HS.merge_style(cfg)
+        # 同时更新「上一次长视频仪表盘配置」，新建长视频工程时直接沿用
+        HS.save_dashboard_defaults("long", self._collect_project_data())
 
     # ── 右侧 Dock ──
 
@@ -3021,10 +3023,13 @@ class MainWindow(QMainWindow):
         path = path.strip()
         if not path:
             return
-        # 新建工程沿用共享外观设置（颜色/样式/数据项），关键节点只在
-        # 同一份 KML 时继承；分段、时长帧率等与具体轨迹绑定的字段不继承
+        # 新建工程沿用「上一次长视频仪表盘」的完整配置（画布大小/布局/外观/
+        # 时长帧率等），只排除与具体轨迹绑定的字段；没有存档时退回共享外观
         style = HS.style_overrides(path)
-        if not style and self.renderer is not None:
+        defaults = HS.load_dashboard_defaults("long")
+        if defaults:
+            style = {**style, **defaults}
+        elif not style and self.renderer is not None:
             # 首次使用（还没有存档）：直接沿用当前会话的公共外观设置
             style = _style_payload(self._collect_project_data())
         self._loading = True
@@ -3128,6 +3133,28 @@ class MainWindow(QMainWindow):
                 pass
             self.spin_width.blockSignals(False)
             self.spin_height.blockSignals(False)
+        # 时长 / 帧率 / 输出倍率 / 分段设置（新建工程沿用上次长仪表盘参数）
+        dur = s.get("duration")
+        if dur is not None:
+            self.spin_duration.blockSignals(True)
+            self.spin_duration.setValue(max(1, min(3600, int(dur))))
+            self.spin_duration.blockSignals(False)
+        fps = s.get("fps")
+        if fps is not None:
+            self.spin_fps.blockSignals(True)
+            self.spin_fps.setValue(max(1, min(60, int(fps))))
+            self.spin_fps.blockSignals(False)
+        rs = s.get("render_scale")
+        if rs is not None:
+            idx = self.combo_render_scale.findData(int(rs))
+            if idx >= 0:
+                self.combo_render_scale.blockSignals(True)
+                self.combo_render_scale.setCurrentIndex(idx)
+                self.combo_render_scale.blockSignals(False)
+        if s.get("seg_fps") is not None:
+            self._seg_fps = max(1, min(120, int(s["seg_fps"])))
+        if s.get("seg_traj_style"):
+            self._seg_traj_style = str(s["seg_traj_style"])
         # 外观与仪表：统一交给共享窗口套到 renderer（轨迹/数据项/地图等）
         self.appearance_dlg.apply_project(s)
         self._refresh_style_items()
@@ -3800,9 +3827,11 @@ class MainWindow(QMainWindow):
                 pass   # 保存失败不阻止操作
         else:
             self._mark_dirty()
-        # 公共外观设置存档，供下次新建工程继承
+        # 公共外观设置 + 上次长视频仪表盘完整配置，供下次新建工程继承
         if self.renderer is not None:
-            save_style_defaults(self._collect_project_data())
+            data = self._collect_project_data()
+            save_style_defaults(data)
+            HS.save_dashboard_defaults("long", data)
         # last_save_dir 跨工程共享，写回全局 settings
         self.settings["last_save_dir"] = self._last_save_dir
         save_global_settings(self.settings)
@@ -3817,9 +3846,11 @@ class MainWindow(QMainWindow):
         self.settings["last_save_dir"] = self._last_save_dir
         self.settings["default_canvas"] = [self._cw, self._ch]
         save_global_settings(self.settings)
-        # 公共外观设置存档，供下次新建工程继承
+        # 公共外观设置 + 上次长视频仪表盘完整配置，供下次新建工程继承
         if self.renderer is not None:
-            save_style_defaults(self._collect_project_data())
+            data = self._collect_project_data()
+            save_style_defaults(data)
+            HS.save_dashboard_defaults("long", data)
         super().closeEvent(event)
 
 

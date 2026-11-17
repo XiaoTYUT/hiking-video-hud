@@ -103,6 +103,40 @@ STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
 STYLE_DEFAULTS_PATH = (Path(os.environ.get("APPDATA", "")) / "KmlPath"
                        / "style_defaults.json")
 
+# 两种仪表盘各自的「上一次配置」：新建工程时直接沿用同类仪表盘的最后参数
+LONG_DEFAULTS_PATH = STYLE_DEFAULTS_PATH.with_name("long_dashboard_defaults.json")
+SHORT_DEFAULTS_PATH = STYLE_DEFAULTS_PATH.with_name("short_dashboard_defaults.json")
+
+# 与具体轨迹/工程绑定的字段，不写进公共默认配置
+_DASHBOARD_BOUND_KEYS = {"version", "kml_path", "key_nodes", "key_nodes_kml",
+                         "key_nodes_by_kml", "segments",
+                         "trajectory"}   # 轨迹平移/缩放随轨迹包围盒，不继承
+
+
+def _dashboard_defaults_path(kind: str) -> Path:
+    return LONG_DEFAULTS_PATH if kind == "long" else SHORT_DEFAULTS_PATH
+
+
+def load_dashboard_defaults(kind: str) -> dict:
+    """读取长/短视频仪表盘上一次的完整配置（不含轨迹绑定项）。"""
+    try:
+        data = json.loads(_dashboard_defaults_path(kind).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_dashboard_defaults(kind: str, data: dict) -> None:
+    """把当前仪表盘的配置存成同类仪表盘下次新建工程的默认值。"""
+    clean = {k: v for k, v in data.items() if k not in _DASHBOARD_BOUND_KEYS}
+    try:
+        path = _dashboard_defaults_path(kind)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(clean, ensure_ascii=False, indent=2),
+                        encoding="utf-8")
+    except OSError:
+        pass
+
 
 def apply_style(r, cfg: dict, overlay: bool = False,
                 key_nodes: bool = False) -> None:
