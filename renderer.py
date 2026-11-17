@@ -1031,8 +1031,10 @@ class Renderer:
         # delta=+1 文字更小(更多地名) / 0 标准 / -1 较大 / -2 特大
         self.map_text_delta = 0
         self.map_arrow_size = 14               # 位置箭头基础长度(px，scale=1时)
-        # 位置标记样式：arrow 方向箭头（随运动方向转向）/ donkey 驴头（恒正立）
+        # 位置标记样式：arrow 方向箭头（随运动方向转向）/ donkey 驴头（可选扭转）
         self.map_arrow_style = "arrow"
+        # 驴头是否跟随运动方向扭转（heading_up 时地图已转，驴头恒正立即可）
+        self.map_donkey_twist = True
         # 朝向模式：False=正北朝上（地图不转，箭头指运动方向）；
         #           True=运动方向朝上（地图旋转使行进方向朝屏幕上方，指北针指示真北）
         self.map_heading_up = False
@@ -2748,7 +2750,15 @@ class Renderer:
             donkey = _donkey_marker(max(8, int(al * 2)))
 
         if donkey is not None:
-            # 驴头恒正立：不随运动方向/地图旋转摆头，始终朝屏幕上方
+            # 驴头朝运动方向扭转：素材正立朝屏幕下方，逆时针旋转 bearing-90° 后与 dir 同向；
+            # heading_up 时地图已转使运动方向朝上，驴头恒正立即可
+            twist = (getattr(self, "map_donkey_twist", True)
+                     and not heading_up and mlen > 0.001)
+            if twist:
+                dir_x, dir_y = mvx / mlen, mvy / mlen
+                # 屏幕坐标 atan2：+x=0°, +y=90°；驴脸默认朝 +y(90°)，故减去 90°
+                bearing_dg = math.degrees(math.atan2(dir_y, dir_x)) - 90.0
+                donkey = donkey.rotate(bearing_dg, resample=Image.BICUBIC, expand=False)
             px = cx_panel - donkey.width // 2
             py = cy_panel - donkey.height // 2
             if img.mode == "RGBA":

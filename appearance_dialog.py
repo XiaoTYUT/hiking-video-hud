@@ -73,6 +73,8 @@ MAP_ITEMS = [
                                              ("运动方向朝上", True)]),
     ("map_arrow_style", "位置标记", "combo", [("方向箭头", "arrow"),
                                               ("驴头图标", "donkey")]),
+    ("map_donkey_twist", "驴头扭转", "combo", [("跟随运动方向", True),
+                                               ("保持正立", False)]),
     ("map_text_delta", "文字图例", "combo", [("较小（更多地名）", 1),
                                              ("标准", 0),
                                              ("较大", -1),
@@ -138,7 +140,7 @@ DEFAULTS = {
     "map_zoom": 15, "map_scale": 1.0, "map_shape": "rect",
     "map_style": "standard", "map_traj_style": "contrast",
     "map_heading_up": False, "map_text_delta": 0, "map_arrow_size": 14,
-    "map_arrow_style": "arrow",
+    "map_arrow_style": "arrow", "map_donkey_twist": True,
 }
 
 def _scroll_page():

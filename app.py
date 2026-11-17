@@ -58,7 +58,8 @@ _PROJECT_FIELDS = (
     "segments",
     "trajectory", "panel", "map",
     "show_map", "map_zoom", "map_shape", "map_text_delta",
-    "map_arrow_size", "map_arrow_style", "map_heading_up", "map_show_trajectory",
+    "map_arrow_size", "map_arrow_style", "map_donkey_twist",
+    "map_heading_up", "map_show_trajectory",
     "map_traj_ahead_m", "map_style", "map_traj_style",
     "show_elev_profile", "elev_profile_pos",
     "elev_profile_w", "elev_profile_h",
@@ -3648,6 +3649,8 @@ class MainWindow(QMainWindow):
                                if self.renderer else 14),
             "map_arrow_style": (self.renderer.map_arrow_style
                                 if self.renderer else "arrow"),
+            "map_donkey_twist": (self.renderer.map_donkey_twist
+                                 if self.renderer else True),
             "map_heading_up": (self.renderer.map_heading_up
                                if self.renderer else False),
             "map_show_trajectory": (self.renderer.map_show_trajectory
