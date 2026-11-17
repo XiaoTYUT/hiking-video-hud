@@ -33,17 +33,27 @@ from renderer import (GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
 # 以百分比显示的缩放项（Renderer 里存的是 0.1~6 的倍率）
 PERCENT_ATTRS = {"panel_scale", "trajectory_scale", "map_scale"}
 
-# 尺寸项：(属性, 标签, 最小, 最大, 步长, 小数, 所在页)
+# 尺寸项：(所在页, 属性, 标签, 最小, 最大, 步长, 小数, 插到哪一项之后)
+# 尺寸不再集中放在一个「尺寸」分组里，而是插回各自组件的分组内；
+# 锚点为样式属性名或前面已插入的尺寸属性名，None = 放在分组最前。
 SIZE_ITEMS = [
-    ("panel_scale", "面板缩放", 10, 600, 5, 0, "panel"),
-    ("slope_gauge_size", "坡度仪大小", 60, 900, 5, 0, "gauge"),
-    ("elev_profile_w", "海拔图宽度", 120, 1600, 10, 0, "elev"),
-    ("elev_profile_h", "海拔图高度", 80, 900, 5, 0, "elev"),
-    ("progress_ring_size", "进度环大小", 50, 900, 5, 0, "ring"),
-    ("hr_card_w", "心率卡宽度", 100, 900, 10, 0, "heart"),
-    ("hr_card_h", "心率卡高度", 60, 600, 5, 0, "heart"),
-    ("trajectory_scale", "轨迹缩放", 10, 800, 5, 0, "track"),
+    ("panel", "panel_scale", "面板缩放", 10, 600, 5, 0, None),
+    ("gauge", "slope_gauge_size", "坡度仪大小", 60, 900, 5, 0,
+     "show_slope_gauge"),
+    ("elev", "elev_profile_w", "海拔图宽度", 120, 1600, 10, 0,
+     "show_elev_profile"),
+    ("elev", "elev_profile_h", "海拔图高度", 80, 900, 5, 0, "elev_profile_w"),
+    ("ring", "progress_ring_size", "进度环大小", 50, 900, 5, 0,
+     "show_progress_ring"),
+    ("heart", "hr_card_w", "心率卡宽度", 100, 900, 10, 0, "show_heart_card"),
+    ("heart", "hr_card_h", "心率卡高度", 60, 600, 5, 0, "hr_card_w"),
+    ("track", "trajectory_scale", "轨迹缩放", 10, 800, 5, 0,
+     "trajectory_width"),
 ]
+
+# 尺寸项所在页 → 页面里的分组标题
+PAGE_GROUP = {"panel": "面板背景", "gauge": "动态坡度仪", "elev": "海拔一览图",
+              "ring": "进度环", "heart": "心率卡", "track": "轨迹"}
 
 # 地图导航项：(属性, 标签, 类型, 其余参数)
 MAP_ITEMS = [
@@ -73,6 +83,7 @@ GROUP_PAGES = {
     "海拔一览图": "elev",
     "进度环": "ring",
     "心率卡": "heart",
+    "心率模型": "heart",
     "心率卡外观": "heart",
     "轨迹": "track",
 }
@@ -150,7 +161,6 @@ class AppearanceDialog(QDialog):
         self.setMinimumSize(540, 600)
 
         self._controls: dict[str, tuple] = {}
-        self._size_grids: dict[str, QFormLayout] = {}
         self._field_checks: dict[str, QCheckBox] = {}
         self.list_nodes: QListWidget | None = None
 
@@ -171,10 +181,14 @@ class AppearanceDialog(QDialog):
         panel_tabs = QTabWidget()
         p1, l1 = _scroll_page()
         p2, l2 = _scroll_page()
-        p3, l3 = _scroll_page()
+        p_elev, l_elev = _scroll_page()
+        p_ring, l_ring = _scroll_page()
+        p_heart, l_heart = _scroll_page()
         panel_tabs.addTab(p1, "面板与背景")
-        panel_tabs.addTab(p2, "坡度仪")
-        panel_tabs.addTab(p3, "海拔图 & 进度环")
+        panel_tabs.addTab(p2, "动态坡度仪")
+        panel_tabs.addTab(p_elev, "海拔一览图")
+        panel_tabs.addTab(p_ring, "进度环")
+        panel_tabs.addTab(p_heart, "心率卡")
         tabs.addTab(panel_tabs, "数据面板")
 
         p_map, l_map = _scroll_page()
@@ -182,8 +196,8 @@ class AppearanceDialog(QDialog):
         p_track, l_track = _scroll_page()
         tabs.addTab(p_track, "轨迹与标注")
 
-        pages = {"panel": l1, "gauge": l2, "elev": l3, "ring": l3,
-                 "heart": l3, "track": l_track}
+        pages = {"panel": l1, "gauge": l2, "elev": l_elev, "ring": l_ring,
+                 "heart": l_heart, "track": l_track}
 
         # 数据项显示
         fg = QGroupBox("数据项显示")
@@ -195,20 +209,23 @@ class AppearanceDialog(QDialog):
             fgrid.addWidget(chk, i // 2, i % 2)
         l1.addWidget(fg)
 
-        # 尺寸项（同一页共用一个「尺寸」分组）
-        slot = {"panel": "p1", "gauge": "p2", "elev": "p3",
-                "ring": "p3", "heart": "p3", "track": "ptrack"}
-        for attr, label, lo, hi, step, dec, page in SIZE_ITEMS:
-            suffix = " %" if attr in PERCENT_ATTRS else " px"
-            self._add_num(self._size_form(pages[page], slot[page]), attr,
-                          label, lo, hi, step, dec, suffix)
-
-        # hud_style 里的分组件配置（按页面内的阅读顺序挂载）
+        # 各组件的配置：样式项 + 尺寸项按阅读顺序合并，
+        # 尺寸（宽/高/大小/缩放）放回各自组件分组，不再集中成一个「尺寸」组
         by_title = dict(HS.STYLE_GROUPS)
+        size_by_title = {}
+        for page, attr, label, lo, hi, step, dec, anchor in SIZE_ITEMS:
+            size_by_title.setdefault(PAGE_GROUP[page], []).append(
+                ("size", attr, label, lo, hi, step, dec, anchor))
         for title in ("面板背景", "动态坡度仪", "海拔一览图", "进度环",
-                      "心率卡", "心率卡外观", "轨迹"):
-            self._add_group(pages[GROUP_PAGES[title]], title,
-                            by_title[title])
+                      "心率卡", "心率模型", "心率卡外观", "轨迹"):
+            rows = [("style",) + item for item in by_title[title]]
+            for spec in size_by_title.get(title, ()):
+                anchor = spec[-1]
+                pos = 0 if anchor is None else next(
+                    (i + 1 for i, r in enumerate(rows) if r[1] == anchor),
+                    len(rows))
+                rows.insert(pos, spec)
+            self._add_group(pages[GROUP_PAGES[title]], title, rows)
 
         # 地图导航
         mg = QGroupBox("地图导航")
@@ -229,9 +246,9 @@ class AppearanceDialog(QDialog):
         extra = getattr(self.host, "extra_options", None)
         if callable(extra):
             extra("gauge", l2)
-            extra("heart", l3)
+            extra("heart", l_heart)
 
-        for lay in (l1, l2, l3, l_map, l_track):
+        for lay in (l1, l2, l_elev, l_ring, l_heart, l_map, l_track):
             lay.addStretch(1)
 
         v = QVBoxLayout(self)
@@ -243,28 +260,25 @@ class AppearanceDialog(QDialog):
         bb.rejected.connect(self.hide)
         v.addWidget(bb)
 
-    def _size_form(self, page_layout, page: str) -> QFormLayout:
-        """取（或创建）某一页的「尺寸」分组表单。"""
-        form = self._size_grids.get(page)
-        if form is None:
-            gb = QGroupBox("尺寸")
-            form = QFormLayout(gb)
-            page_layout.addWidget(gb)
-            self._size_grids[page] = form
-        return form
-
-    def _add_group(self, page_layout, title: str, items) -> None:
+    def _add_group(self, page_layout, title: str, rows) -> None:
         gb = QGroupBox(title)
         form = QFormLayout(gb)
-        for item in items:
-            attr, label, kind = item[0], item[1], item[2]
+        for row in rows:
+            if row[0] == "size":
+                # ("size", 属性, 标签, 最小, 最大, 步长, 小数, 锚点)
+                _, attr, label, lo, hi, step, dec = row[:7]
+                suffix = " %" if attr in PERCENT_ATTRS else " px"
+                self._add_num(form, attr, label, lo, hi, step, dec, suffix)
+                continue
+            # ("style", 属性, 标签, 类型, 其余参数)
+            attr, label, kind = row[1], row[2], row[3]
             if kind == "num":
-                self._add_num(form, attr, label, *item[3:])
+                self._add_num(form, attr, label, *row[4:])
             elif kind == "color":
                 self._add_color(form, attr, label)
             elif kind == "combo":
                 self._add_combo(form, attr, label,
-                                COMBO_LABELS.get(attr, item[3]))
+                                COMBO_LABELS.get(attr, row[4]))
             elif kind == "bool":
                 self._add_bool(form, attr, label)
         page_layout.addWidget(gb)

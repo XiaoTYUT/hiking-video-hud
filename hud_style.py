@@ -33,11 +33,11 @@ STYLE_GROUPS = [
     ("轨迹", [
         ("trajectory_width", "线宽", "num", 2, 80, 1, 0),
         ("node_font_size", "节点字号", "num", 8, 140, 1, 0),
-        ("unvisited_color", "未走", "color"),
-        ("visited_color", "已走", "color"),
-        ("start_color", "起点", "color"),
-        ("end_color", "终点", "color"),
-        ("node_color", "节点", "color"),
+        ("unvisited_color", "未走颜色", "color"),
+        ("visited_color", "已走颜色", "color"),
+        ("start_color", "起点颜色", "color"),
+        ("end_color", "终点颜色", "color"),
+        ("node_color", "节点颜色", "color"),
     ]),
     ("动态坡度仪", [
         ("show_slope_gauge", "显示坡度仪", "bool"),
@@ -65,6 +65,8 @@ STYLE_GROUPS = [
     ("心率卡", [
         ("show_heart_card", "显示心率卡", "bool"),
         ("hr_card_style", "样式", "combo", ["pulse", "ecg"]),
+    ]),
+    ("心率模型", [
         ("hr_age", "年龄", "num", 10, 90, 1, 0),
         ("hr_rest", "静息心率", "num", 35, 110, 1, 0),
         ("hr_vo2max", "最大摄氧量", "num", 20, 80, 1, 0),
