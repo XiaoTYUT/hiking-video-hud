@@ -94,6 +94,11 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
   倍率提升时画布、投影、所有固定像素尺寸同步 ×N，构图完全不变
   - `_map_render_params` 中超采样只放大 `panel`，瓦片 zoom/zf/span **保持原样**（不改用户地图配置）
   - 持久化在 .kmlproj；GUI 入口在「时长&帧率」面板，`lbl_out_size` 实时显示输出像素与建议提示
+- **组件内部抗锯齿（1× 输出时 2026-11-17 改版）**：都是先放大绘制、再面积平均（`Image.reduce`）缩回，
+  不要用 `Image.resize(LANCZOS)` 或 `QImage.scaled(SmoothTransformation)`（后者是双线性跳采样，降采样反而发硬）
+  - 地图面板：**只对覆盖层（轨迹/箭头/边框/指北针）做 3× 超采样**，瓦片底图永远按 1× 面板尺寸直接绘制；
+    整幅放大再缩小只会把瓦片糊掉，且 PIL 的 RGBA 仿射是慢速实现（瓦片合成图用 RGB 走快路径）
+  - 海拔图 3×、坡度仪 3×（`gauge_paint.paint_gauge`，GUI 预览 `supersample=False` 走矢量直绘）
 - 无进度条（硬约束）
 - 轨迹配色：未走紫 `(180,100,255,200)`，已走红 `(255,70,70,230)`；线宽 `trajectory_width`（默认16，GUI 2-30），红=紫+1px
 - 线宽/标记半径在视频里要乘 `trajectory_scale`（否则缩放后 GUI 与视频不一致）
@@ -106,6 +111,7 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
 - Web 墨卡托投影（`_lonlat_to_webmerc_px`）；瓦片 URL `webrd0{s}.is.autonavi.com ... style=8`
 - 瓦片磁盘缓存 `%APPDATA%\KmlPath\tiles\`（{z}_{x}_{y}.png）
 - 文字图例大小：取 zoom+delta 级瓦片同范围裁剪再缩放（`map_text_delta`）
+  - **卫星底图（`map_style="satellite"`）忽略 `map_text_delta`**：卫星瓦片没有地名图例，delta=-1 只会把瓦片放大成 2×2 像素块
 - 地图形状：方形/圆形（alpha 遮罩裁剪，圆环描边）；运动方向箭头（绿填充白边三角，静止圆形），大小 4-80px
 - 地图面板不显示轨迹；缩放 3-18 默认 15
 - GUI 瓦片刷新：wheel/keyPress/scroll → 150ms 防抖 `_tile_timer`（防瓦片风暴）

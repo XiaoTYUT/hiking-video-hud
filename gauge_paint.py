@@ -112,7 +112,7 @@ def paint_gauge(painter, r, s: float, pct: float, idx: float, ss: float = 1.0,
     """按 r.gauge_style 分发给三种样式绘制函数（带超采样抗锯齿）。
 
     先用 QPainter 在 3×（1× 输出）/2×（2× 输出）离屏 QImage 上矢量绘制，
-    再平滑缩到目标尺寸后画到传入 painter 上：细弧、圆角、文字描边的硬边
+    再面积平均缩到目标尺寸后画到传入 painter 上：细弧、圆角、文字描边的硬边
     会明显减少。GUI 预览传 supersample=False，直接矢量绘制以保持缩放清晰。
     """
     from PyQt5.QtCore import QRectF, Qt
@@ -134,8 +134,17 @@ def paint_gauge(painter, r, s: float, pct: float, idx: float, ss: float = 1.0,
     _paint_gauge_core(p, r, s * aa, pct, idx, ss * aa)
     p.end()
 
-    scaled = qimg.scaled(tw, th, Qt.IgnoreAspectRatio,
-                         Qt.SmoothTransformation)
+    # 缩小用 PIL 盒式平均（面积平均），不要用 QImage.scaled(SmoothTransformation)：
+    # 后者是双线性采样，aa 倍缩小时只取少数像素、跳采样，边缘反而发硬。
+    # QImage 为预乘 ARGB32，内存字节序 BGRA；预乘下逐通道平均仍是合法预乘值，
+    # 因此按 BGRA 读入 PIL、缩小后再按同一格式写回，不会产生透明边缘黑边。
+    ptr = qimg.constBits()
+    ptr.setsize(qimg.byteCount())
+    pil = Image.frombytes("RGBA", (tw * aa, th * aa), bytes(ptr),
+                          "raw", "BGRA", qimg.bytesPerLine(), 1)
+    pil = pil.reduce(aa)                       # 整数倍面积平均（等价 aa×aa 箱式滤波）
+    buf = pil.tobytes("raw", "BGRA")
+    scaled = QImage(buf, tw, th, QImage.Format_ARGB32_Premultiplied).copy()
     painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
     painter.drawImage(QRectF(0, 0, tw, th), scaled)
 

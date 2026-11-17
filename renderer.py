@@ -1776,8 +1776,6 @@ class Renderer:
         PIL 的 ImageDraw 没有抗锯齿，1× 输出时曲线/圆点/文字/边框全是硬边；
         放大 aa 倍绘制后平滑缩小即可消除（不改变面板尺寸与布局比例）。
         """
-        pw = max(1, int(round(self.elev_profile_w * ss)))
-        ph = max(1, int(round(self.elev_profile_h * ss)))
         wi = max(2, int(round(self.elev_profile_w * ss * aa)))
         hi = max(2, int(round(self.elev_profile_h * ss * aa)))
         # 底图缓存与浅拷贝共享：高倍底图只建一次，后续帧直接复用
@@ -1789,7 +1787,9 @@ class Renderer:
         prev._elev_aa = True
         layer = Image.new("RGBA", (wi, hi), (0, 0, 0, 0))
         prev._draw_elev_profile(layer, ImageDraw.Draw(layer), idx_f)
-        return layer.resize((pw, ph), Image.LANCZOS)
+        # 用面积平均（reduce）而不是 LANCZOS resize：aa 倍整数缩小下两者效果相当，
+        # reduce 快一个数量级；按 aa 整除取目标尺寸，分数尺寸也不会错位
+        return layer.reduce(aa)
 
     def _draw_elev_profile(self, img: Image.Image, d: ImageDraw.ImageDraw,
                            idx_f: float) -> None:
@@ -1804,7 +1804,7 @@ class Renderer:
         aa = 3 if ss <= 1 else (2 if ss == 2 else 1)
         if aa > 1 and not getattr(self, "_elev_aa", False):
             if (self.elev_profile_w * ss * aa
-                    * self.elev_profile_h * ss * aa) <= 1_500_000:
+                    * self.elev_profile_h * ss * aa) <= 1_800_000:
                 self._blit_clipped(img, self._elev_aa_layer(idx_f, ss, aa),
                                    self.elev_profile_pos, ss)
                 return
@@ -2339,7 +2339,12 @@ class Renderer:
         ss = int(getattr(self, "_ss", 1) or 1)
         panel_base = int(self.map_size * self.map_scale)
         z = max(3, min(18, int(self.map_zoom)))
-        zf = max(3, min(18, z + int(self.map_text_delta)))
+        # 卫星底图没有地名图例，map_text_delta 对它只会把瓦片放大后发虚/发块，
+        # 因此卫星样式固定取 z 级瓦片，保证 1:1 像素（最低清晰度损失）
+        if getattr(self, "map_style", "standard") == "satellite":
+            zf = z
+        else:
+            zf = max(3, min(18, z + int(self.map_text_delta)))
         span = panel_base * (2.0 ** (zf - z))
         panel = panel_base * ss
         return z, zf, span, panel
@@ -2440,25 +2445,39 @@ class Renderer:
         lon0, lat0 = self._interp_lonlat(idx_f)
         ss = int(getattr(self, "_ss", 1) or 1)
 
-        # 内部超采样：瓦片圆遮罩、轨迹折线、箭头、边框、指北针都是 ImageDraw
-        # 硬边绘制。整个面板在 ss×aa 画布上画完再 LANCZOS 缩回 ss 倍，
-        # 边缘被平滑（_map_aa 防递归；z/zf/span 不变，地理范围与图例大小一致）。
+        # 内部抗锯齿：瓦片圆遮罩、轨迹折线、箭头、边框、指北针都是 ImageDraw
+        # 硬边绘制，需要超采样后面积平均缩小（_map_aa 防递归）。
+        # 只对「覆盖层」超采样、瓦片底图保持 1× 原分辨率：
+        #   - 卫星/标准瓦片放大再缩小只会变糊，放大画面得不到任何清晰度收益
+        #   - 覆盖层像素总量小，aa 倍绘制 + reduce 面积的代价远低于整幅放大
         # 面板本身就很大（放大过）时跳过：耗时随面积增长，锯齿占比已很小
-        aa = 2 if ss <= 2 else 1
+        aa = 3 if ss <= 1 else (2 if ss == 2 else 1)
         if aa > 1 and not getattr(self, "_map_aa", False):
             _z, _zf, _span, panel = self._map_render_params()
-            if panel * aa <= 1200:
+            if panel * aa <= 1400:
+                # 轨迹投影缓存先算在主对象上：浅拷贝共享属性，覆盖层那一趟
+                # 直接命中缓存，避免每帧把几千个点重算一遍墨卡托投影
+                if getattr(self, "map_show_trajectory", False):
+                    self._map_traj_px(_zf)
+                # 1) 覆盖层：aa 倍透明画布上绘制 → 面积平均缩小到 1×
                 prev = copy.copy(self)
                 prev._ss = ss * aa
                 prev.map_pos = (0.0, 0.0)
                 prev._map_aa = True
+                prev._map_overlay_only = True
                 _z2, _zf2, _span2, inner = prev._map_render_params()
                 # 右/下各多留 1 个输出像素：面板边框描在 panel 边上，不能裁掉
                 layer = Image.new("RGBA", (inner + aa, inner + aa),
                                   (0, 0, 0, 0))
                 prev._draw_map(layer, ImageDraw.Draw(layer), idx)
-                out = layer.resize((panel + 1, panel + 1), Image.LANCZOS)
-                self._blit_clipped(img, out, self.map_pos, ss)
+                overlays = layer.reduce(aa)
+                # 2) 瓦片底图：1× 面板尺寸直接绘制（不放大，保持原始清晰度）
+                base = copy.copy(self)
+                base._map_aa = True          # 防递归：底图这一路不再进超采样分支
+                base._map_skip_overlays = True
+                base._draw_map(img, ImageDraw.Draw(img), idx)
+                # 3) 覆盖层叠到瓦片底图之上
+                self._blit_clipped(img, overlays, self.map_pos, ss)
                 return
 
         # z/zf/span/panel 统一由 _map_render_params 给出（已含超采样调整）
@@ -2478,50 +2497,63 @@ class Renderer:
         bearing = math.degrees(math.atan2(mvx, -mvy))
         big = max(panel, int(round(panel * math.sqrt(2.0))))
 
-        # 需要的瓦片范围
-        tx0 = int((cx_g - half) // 256)
-        tx1 = int((cx_g + half) // 256)
-        ty0 = int((cy_g - half) // 256)
-        ty1 = int((cy_g + half) // 256)
-
-        # 合成瓦片
-        cw = (tx1 - tx0 + 1) * 256
-        ch = (ty1 - ty0 + 1) * 256
-        composite = Image.new("RGBA", (cw, ch), (240, 240, 240, 255))
-        for tx in range(tx0, tx1 + 1):
-            for ty in range(ty0, ty1 + 1):
-                tile = self._get_tile(zf, tx, ty)
-                if tile is not None:
-                    composite.paste(tile, ((tx - tx0) * 256, (ty - ty0) * 256))
-
-        # 裁剪到显示范围（以当前位置为中心）：裁切原点保留浮点，用仿射变换
-        # 做亚像素平移 + 缩放。旧实现把原点 round 到整数像素，高 zoom 下
-        # 每帧的亚像素位移被吃掉，表现为「每几帧才挪 1px」的一卡一卡
-        ox_f = cx_g - tx0 * 256 - half
-        oy_f = cy_g - ty0 * 256 - half
-        crop_span = span * expand
-        target = big if heading_up else panel
-        scale = crop_span / max(1.0, float(target))
-        cropped = composite.transform(
-            (target, target), Image.AFFINE,
-            (scale, 0.0, ox_f, 0.0, scale, oy_f),
-            resample=Image.BICUBIC,
-            fillcolor=(240, 240, 240, 255))   # 边缘采样外溢 = 瓦片底色
-
-        if heading_up:
-            rotated = cropped.rotate(bearing, resample=Image.BICUBIC)
-            # 从旋转后的外接正方形中心裁出面板大小
-            bx = (big - panel) // 2
-            cropped = rotated.crop((bx, bx, bx + panel, bx + panel))
-
-        # 贴到视频帧上（圆形用 alpha 遮罩，保持圆外区域透明）
+        # 圆形容器遮罩（底图裁圆 + 轨迹层裁圆都要用，先建好）
         circle = self.map_shape == "circle"
+        mask = None
         if circle:
             mask = Image.new("L", (panel, panel), 0)
             ImageDraw.Draw(mask).ellipse([0, 0, panel - 1, panel - 1], fill=255)
-            img.paste(cropped, (mx, my), mask)
-        else:
-            img.paste(cropped, (mx, my))
+        # 需要取样的地理范围（zf 像素）；轨迹投影缩放也用它，故放在底图段之外
+        crop_span = span * expand
+
+        # 瓦片底图：覆盖层单独超采样的那一路会跳过本段（_map_overlay_only）
+        if not getattr(self, "_map_overlay_only", False):
+            # 需要的瓦片范围
+            tx0 = int((cx_g - half) // 256)
+            tx1 = int((cx_g + half) // 256)
+            ty0 = int((cy_g - half) // 256)
+            ty1 = int((cy_g + half) // 256)
+
+            # 合成瓦片（RGB：瓦片本身不透明，且 PIL 的 RGBA 仿射变换走慢速
+            # 实现，比 RGB 慢 3~4 倍；最后贴图层时再转回 RGBA）
+            cw = (tx1 - tx0 + 1) * 256
+            ch = (ty1 - ty0 + 1) * 256
+            composite = Image.new("RGB", (cw, ch), (240, 240, 240))
+            for tx in range(tx0, tx1 + 1):
+                for ty in range(ty0, ty1 + 1):
+                    tile = self._get_tile(zf, tx, ty)
+                    if tile is not None:
+                        composite.paste(tile.convert("RGB"),
+                                        ((tx - tx0) * 256, (ty - ty0) * 256))
+
+            # 裁剪到显示范围（以当前位置为中心）：裁切原点保留浮点，用仿射变换
+            # 做亚像素平移 + 缩放。旧实现把原点 round 到整数像素，高 zoom 下
+            # 每帧的亚像素位移被吃掉，表现为「每几帧才挪 1px」的一卡一卡
+            ox_f = cx_g - tx0 * 256 - half
+            oy_f = cy_g - ty0 * 256 - half
+            target = big if heading_up else panel
+            scale = crop_span / max(1.0, float(target))
+            cropped = composite.transform(
+                (target, target), Image.AFFINE,
+                (scale, 0.0, ox_f, 0.0, scale, oy_f),
+                resample=Image.BICUBIC,
+                fillcolor=(240, 240, 240))   # 边缘采样外溢 = 瓦片底色
+
+            if heading_up:
+                rotated = cropped.rotate(bearing, resample=Image.BICUBIC)
+                # 从旋转后的外接正方形中心裁出面板大小
+                bx = (big - panel) // 2
+                cropped = rotated.crop((bx, bx, bx + panel, bx + panel))
+
+            # 贴到视频帧上（圆形用 alpha 遮罩，保持圆外区域透明）
+            if circle:
+                img.paste(cropped.convert("RGBA"), (mx, my), mask)
+            else:
+                img.paste(cropped.convert("RGBA"), (mx, my))
+
+        # 只画底图的这一路到此结束，覆盖层由超采样那一路单独合成
+        if getattr(self, "_map_skip_overlays", False):
+            return
 
         # 轨迹叠加（可选）：与瓦片同一套投影/裁剪/旋转，保证与地图像素级对齐。
         # 紫色=未走 / 红色=已走，配色与主画布轨迹一致。
