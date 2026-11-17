@@ -97,7 +97,7 @@ HR_MODEL_KEYS = {"hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
 # 工程文件字段 → Renderer 属性名的特殊映射（其余同名直接赋值）
 STYLE_ALIASES = {"line_width": "trajectory_width"}
 STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
-              "seg_traj_style", "segments", "use_segments", "render_scale",
+              "seg_traj_style", "segments", "render_scale",
               "show_map", "map", "trajectory", "panel", "key_nodes"}
 
 STYLE_DEFAULTS_PATH = (Path(os.environ.get("APPDATA", "")) / "KmlPath"
@@ -144,7 +144,6 @@ def apply_style(r, cfg: dict, overlay: bool = False,
         # 叠加层默认不画地图；工程/样式里显式开启时遵从（短视频仪表盘也能带地图）
         r.show_map = bool(cfg.get("show_map", False))
         r.segments = None
-        r.use_segments = False
     r.hr_recompute()
 
 

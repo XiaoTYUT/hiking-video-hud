@@ -1001,12 +1001,11 @@ class Renderer:
         self._hr_cache = None                # 静态底图缓存（卡底 + 网格 + 标题 + 区间条）
         self.hr_recompute()
 
-        # 分段视频：None = 未设置分段；否则 (cut_points, durations)
+        # 分段视频：None = 未设置（按「时长」生成整段）；否则 (cut_points, durations)
         # cut_points = 轨迹进度分割点列表(0<c<1 升序)，durations = 各段视频秒数
         # 段数 = len(cut_points) + 1，总时长 = sum(durations)
-        # use_segments = 是否启用分段生成（False=整段均匀）；切换不丢失 segments 数据
+        # cut_points 为空且 durations 只有一段 = 整段（在分段设置里不加分割点）
         self.segments = None
-        self.use_segments = False
 
         # 字体
         self.font_big = load_font(24)
@@ -2610,12 +2609,13 @@ class Renderer:
     def _build_frame_plan(self, fps: int, duration_s: int):
         """计算每帧对应的轨迹点索引（idx_list）。
 
-        均匀模式：按真实墙钟时间节奏分配 idx（标记按真实速度走，停顿点停住）。
-        分段模式：段端点严格命中 cut 物理位置（按点索引归一化），
-                  段内通过 cum_time 在段范围内线性插值找 idx，保留真实节奏。
+        无分段数据：按「时长」均匀分配 idx（标记按真实速度走，停顿点停住）。
+        有分段数据（含不加分割点的整段）：段端点严格命中 cut 物理位置
+                  （按点索引归一化），段内通过 cum_time 在段范围内线性插值找 idx，
+                  保留真实节奏；总时长 = 各段时长之和。
         """
-        cuts, durations = self.segments if (self.use_segments and self.segments) else ([], [])
-        if not cuts:
+        cuts, durations = self.segments if self.segments else ([], [])
+        if not durations:
             return self._build_uniform(fps, duration_s)
         return self._build_segmented(fps, cuts, durations)
 

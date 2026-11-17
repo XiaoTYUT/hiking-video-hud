@@ -30,7 +30,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QDockWidget, QStatusBar, QFrame, QSizePolicy,
     QCheckBox, QGridLayout, QColorDialog, QDialog, QDialogButtonBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QMenu, QToolButton,
-    QRadioButton, QButtonGroup, QComboBox, QGraphicsPixmapItem,
+    QComboBox, QGraphicsPixmapItem,
     QInputDialog, QScrollArea, QTabWidget,
 )
 
@@ -55,7 +55,7 @@ _PROJECT_FIELDS = (
     "kml_path", "canvas", "line_width", "node_font_size", "node_color",
     "unvisited_color", "visited_color", "start_color", "end_color",
     "duration", "fps", "seg_fps", "seg_traj_style", "panel_fields", "key_nodes",
-    "use_segments", "segments",
+    "segments",
     "trajectory", "panel", "map",
     "show_map", "map_zoom", "map_shape", "map_text_delta",
     "map_arrow_size", "map_heading_up", "map_show_trajectory",
@@ -87,7 +87,7 @@ SETTINGS_PATH = _settings_path()
 STYLE_DEFAULTS_PATH = HS.STYLE_DEFAULTS_PATH
 _STYLE_EXCLUDED_KEYS = {
     "version", "kml_path", "canvas", "duration", "fps",
-    "key_nodes", "segments", "use_segments",
+    "key_nodes", "segments",
     "trajectory",   # 轨迹平移/缩放与具体轨迹的包围盒绑定，不继承
 }
 
@@ -1778,10 +1778,12 @@ class SegmentDialog(QDialog):
             for d in durs:
                 acc += max(1, int(round(d * self.fps)))
                 self.end_frames.append(acc)
+            # 「清除全部分段」回到整段时沿用当前总长，而不是主界面里过期的时长
+            self._default_frames = max(1, acc)
         else:
             self.cuts = []
-            self.end_frames = [max(1, int(round(default_duration * self.fps)))]
-        self._default_frames = max(1, int(round(default_duration * self.fps)))
+            self._default_frames = max(1, int(round(default_duration * self.fps)))
+            self.end_frames = [self._default_frames]
         # 派生量
         self.durations_frames = []
         self.cut_frames = []
@@ -1801,6 +1803,7 @@ class SegmentDialog(QDialog):
 
         lay = QVBoxLayout(self)
         tip = QLabel("滚轮缩放 · 方向键（↑↓←→）平移 · 左键点击轨迹添加分割点 · 右键删除\n"
+                     "不添加分割点 = 整段：只填一段的「截止时间」，即整段视频时长\n"
                      "按住 Shift 显示各点打点时间（放大到足够倍数才会显示）\n"
                      "「截止时间」逐段独立填写（时:分:秒:帧），互不影响；"
                      "若前段截止时间 ≥ 后段，将标红并禁止保存")
@@ -2323,13 +2326,12 @@ class SegmentDialog(QDialog):
             f"视频总长： {self._fmt_hmsf(self.total_frames)}（= 末段截止时间，{total_s:.2f} s）")
 
     def result_segments(self):
-        """返回 (cuts, durations) 供 Renderer 使用；cuts 为空表示未分段。
+        """返回 (cuts, durations) 供 Renderer 使用。
         durations 单位为秒（float），renderer 端 round(dur * fps_out) 还原输出帧数。
+        cuts 为空 = 未加分割点：durations 只有一段，即整段视频时长。
         换算基准 = 当前「分段帧率」（self.fps）：秒数 = 帧数 ÷ 分段帧率，
         与主界面输出帧率无关。
         """
-        if not self.cuts:
-            return None
         durations = []
         prev = 0
         for t in self.end_frames:
@@ -2583,27 +2585,12 @@ class MainWindow(QMainWindow):
         # 画布尺寸变化时同步刷新「输出尺寸」
         self.spin_width.valueChanged.connect(self._update_frames_label)
         self.spin_height.valueChanged.connect(self._update_frames_label)
-        # 生成方式：整段 vs 分段（分段数据始终保留，切换不丢失）
-        self.rb_uniform = QRadioButton("整段")
-        self.rb_segments = QRadioButton("分段")
-        self._seg_mode_group = QButtonGroup(self)
-        self._seg_mode_group.addButton(self.rb_uniform)
-        self._seg_mode_group.addButton(self.rb_segments)
-        self.rb_uniform.blockSignals(True)
-        self.rb_segments.blockSignals(True)
-        self.rb_uniform.setChecked(not self.settings.get("use_segments", False))
-        self.rb_segments.setChecked(bool(self.settings.get("use_segments", False)))
-        self.rb_uniform.blockSignals(False)
-        self.rb_segments.blockSignals(False)
-        self.rb_uniform.toggled.connect(self._on_seg_mode_changed)
-        self.rb_segments.toggled.connect(self._on_seg_mode_changed)
+        # 生成方式：只有「分段设置」这一种入口；不加分割点 = 整段
         self.btn_segments = QPushButton("✂️ 分段设置…")
         self.btn_segments.clicked.connect(self._open_segment_dialog)
-        self.lbl_seg_status = QLabel("未分段（整段均匀）")
+        self.lbl_seg_status = QLabel("未设置（按「时长」生成整段）")
         self.lbl_seg_status.setWordWrap(True)
         seg_row = QHBoxLayout()
-        seg_row.addWidget(self.rb_uniform)
-        seg_row.addWidget(self.rb_segments)
         seg_row.addWidget(self.btn_segments)
         seg_row.addWidget(self.lbl_seg_status, 1)
         _seg_w = QWidget(); _seg_w.setLayout(seg_row)
@@ -2650,9 +2637,10 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
     def _update_frames_label(self, *_):
-        if self.renderer is not None and self.renderer.use_segments and self.renderer.segments:
-            total = int(round(sum(self.renderer.segments[1]) * self.spin_fps.value()))
-            self.lbl_frames.setText(f"总帧数: {total}（分段模式）")
+        segs = self.renderer.segments if self.renderer is not None else None
+        if segs:
+            total = int(round(sum(segs[1]) * self.spin_fps.value()))
+            self.lbl_frames.setText(f"总帧数: {total}（按分段时长）")
         else:
             total = self.spin_duration.value() * self.spin_fps.value()
             self.lbl_frames.setText(f"总帧数: {total}")
@@ -2680,6 +2668,8 @@ class MainWindow(QMainWindow):
         """勾选「10× 自动」时，把时长同步为 轨迹总时长 ÷ 10。"""
         if not self.chk_auto_duration.isChecked():
             return
+        if self.renderer is not None and self.renderer.segments:
+            return   # 有分段数据时总时长由各段决定，自动时长不参与
         d = self._auto_duration_seconds()
         if d <= 0 or d == self.spin_duration.value():
             return
@@ -2688,25 +2678,19 @@ class MainWindow(QMainWindow):
         self.spin_duration.blockSignals(False)
         self._update_frames_label()
 
+    def _sync_duration_enabled(self):
+        """有分段数据时总时长由各段决定，主界面「时长」不可用。"""
+        has_seg = bool(self.renderer.segments) if self.renderer else False
+        self.spin_duration.setEnabled(
+            not has_seg and not self.chk_auto_duration.isChecked())
+        self.spin_duration.setToolTip(
+            "视频总时长由「分段设置」里各段截止时间之和决定" if has_seg else "")
+
     def _on_auto_duration_toggled(self, on: bool):
-        self.spin_duration.setEnabled(not on)
         self.settings["auto_duration"] = bool(on)
         save_global_settings(self.settings)
         self._apply_auto_duration()
-
-    def _on_seg_mode_changed(self):
-        """生成方式切换：整段/分段；分段数据始终保留，不删除。"""
-        use_seg = self.rb_segments.isChecked()
-        if self.renderer is not None:
-            self.renderer.use_segments = use_seg
-        # 整段模式：时长可用、分段设置按钮禁用；分段模式反之
-        self.spin_duration.setEnabled(not use_seg)
-        self.btn_segments.setEnabled(use_seg)
-        self.spin_duration.setToolTip(
-            "分段模式下总时长由各段时长之和决定" if use_seg else "")
-        self._apply_segments_to_ui()
-        self._save_current()
-        self._mark_dirty()
+        self._sync_duration_enabled()
 
     def _open_segment_dialog(self):
         """打开分段设置对话框（非 modal，主窗口可继续操作）；
@@ -2742,18 +2726,18 @@ class MainWindow(QMainWindow):
             self._mark_dirty()
 
     def _apply_segments_to_ui(self):
-        """按 renderer.use_segments + segments 更新主界面状态（标签/按钮可用性）。"""
+        """按 renderer.segments 更新主界面状态（标签/时长可用性）。"""
         segs = self.renderer.segments if self.renderer else None
-        use_seg = self.renderer.use_segments if self.renderer else False
         if segs:
             total = sum(segs[1])
-            self.lbl_seg_status.setText(
-                f"已分 {len(segs[1])} 段 · 共 {total:.2f} s"
-                + ("" if use_seg else "（当前整段模式，分段数据已保留）"))
+            if segs[0]:
+                self.lbl_seg_status.setText(
+                    f"已分 {len(segs[1])} 段 · 共 {total:.2f} s")
+            else:
+                self.lbl_seg_status.setText(f"整段 · 共 {total:.2f} s")
         else:
-            self.lbl_seg_status.setText("未设置分段")
-        self.spin_duration.setEnabled(not use_seg)
-        self.btn_segments.setEnabled(use_seg)
+            self.lbl_seg_status.setText("未设置（按「时长」生成整段）")
+        self._sync_duration_enabled()
         self._update_frames_label()
 
     # ── 外观与仪表配置（与短视频仪表盘共用同一个窗口）──
@@ -3155,14 +3139,6 @@ class MainWindow(QMainWindow):
                     (str(a), float(b), float(c)) for a, b, c in nodes]
             except (TypeError, ValueError):
                 self.renderer.key_nodes = []
-        # 生成方式（整段/分段）
-        use_seg = bool(s.get("use_segments", False))
-        self.rb_uniform.blockSignals(True)
-        self.rb_segments.blockSignals(True)
-        self.rb_uniform.setChecked(not use_seg)
-        self.rb_segments.setChecked(use_seg)
-        self.rb_uniform.blockSignals(False)
-        self.rb_segments.blockSignals(False)
 
     def _apply_state_dict(self, s: dict):
         """从状态 dict 恢复轨迹/面板/地图位置 + 关键节点 + 分段（_load_kml 后调用）。"""
@@ -3250,28 +3226,15 @@ class MainWindow(QMainWindow):
             durs = segs.get("durations")
         elif isinstance(segs, list) and len(segs) == 2:
             cuts, durs = segs[0], segs[1]
-        if cuts and durs:
+        if durs:
             try:
                 # durations 是浮点秒（帧数÷分段帧率），必须保留小数，
                 # 否则 int() 截断会丢失不足 1 秒的帧零头
+                # cuts 为空 = 整段（分段设置里未加分割点）
                 self.renderer.segments = (
-                    [float(c) for c in cuts], [float(d) for d in durs])
+                    [float(c) for c in (cuts or [])], [float(d) for d in durs])
             except (TypeError, ValueError):
                 self.renderer.segments = None
-        if s.get("use_segments") and self.renderer.segments:
-            self.renderer.use_segments = True
-            self.rb_uniform.blockSignals(True)
-            self.rb_segments.blockSignals(True)
-            self.rb_segments.setChecked(True)
-            self.rb_uniform.blockSignals(False)
-            self.rb_segments.blockSignals(False)
-        else:
-            self.renderer.use_segments = False
-            self.rb_uniform.blockSignals(True)
-            self.rb_segments.blockSignals(True)
-            self.rb_uniform.setChecked(True)
-            self.rb_uniform.blockSignals(False)
-            self.rb_segments.blockSignals(False)
         self._apply_segments_to_ui()
         self.appearance_dlg.refresh_from_renderer()
         self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
@@ -3384,8 +3347,6 @@ class MainWindow(QMainWindow):
         # 外观与仪表：把共享窗口当前值整份套到新渲染器（含地图/尺寸）
         self.appearance_dlg.apply_values_to(self.renderer)
         self.renderer.preview_idx = -1.0
-        # 分段生成模式（从 GUI 单选按钮同步）
-        self.renderer.use_segments = self.rb_segments.isChecked()
 
         # 清空并重建 scene
         self.scene.clear()
@@ -3810,7 +3771,6 @@ class MainWindow(QMainWindow):
                              if self.renderer else 9.5),
             "hr_label_color": (list(self.renderer.hr_label_color)
                                if self.renderer else [147, 160, 180]),
-            "use_segments": (self.renderer.use_segments if self.renderer else False),
         }
         if self.trajectory_item is not None:
             p = self.trajectory_item.pos()
