@@ -64,16 +64,20 @@ MAP_ITEMS = [
     ("map_scale", "面板缩放", "num", 30, 600, 5, 0, " %"),
     ("map_shape", "地图形状", "combo", [("方形", "rect"), ("圆形", "circle")]),
     ("map_style", "底图样式", "combo", [("标准地图", "standard"),
-                                        ("卫星影像", "satellite")]),
+                                        ("卫星影像", "satellite"),
+                                        ("卫星影像（含地名）",
+                                         "satellite_labels")]),
     ("map_traj_style", "轨迹样式", "combo", [("高对比（白+主色）", "contrast"),
                                              ("经典（同主画布配色）", "classic")]),
     ("map_heading_up", "朝向模式", "combo", [("正北朝上", False),
                                              ("运动方向朝上", True)]),
+    ("map_arrow_style", "位置标记", "combo", [("方向箭头", "arrow"),
+                                              ("驴头图标", "donkey")]),
     ("map_text_delta", "文字图例", "combo", [("较小（更多地名）", 1),
                                              ("标准", 0),
                                              ("较大", -1),
                                              ("特大", -2)]),
-    ("map_arrow_size", "箭头大小", "num", 4, 80, 2, 0, " px"),
+    ("map_arrow_size", "标记大小", "num", 4, 80, 2, 0, " px"),
 ]
 
 # STYLE_GROUPS 里的分组落在哪一页
@@ -134,6 +138,7 @@ DEFAULTS = {
     "map_zoom": 15, "map_scale": 1.0, "map_shape": "rect",
     "map_style": "standard", "map_traj_style": "contrast",
     "map_heading_up": False, "map_text_delta": 0, "map_arrow_size": 14,
+    "map_arrow_style": "arrow",
 }
 
 def _scroll_page():

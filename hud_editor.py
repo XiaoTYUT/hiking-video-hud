@@ -1101,6 +1101,7 @@ class HudEditor(QMainWindow):
             "map_heading_up": r.map_heading_up,
             "map_text_delta": r.map_text_delta,
             "map_arrow_size": r.map_arrow_size,
+            "map_arrow_style": r.map_arrow_style,
         }
         # 外观参数由 hud_style 统一采集，完整仪表盘用的也是这一份
         self.layouts[self.ratio].update(HS.capture_style(r))

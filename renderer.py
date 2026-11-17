@@ -38,10 +38,16 @@ def _ffmpeg_exe() -> str:
 
 TILE_CACHE_DIR = (Path(os.environ.get("APPDATA", Path.home())) / "KmlPath" / "tiles")
 
+# 卫星影像 + 注记层合成结果的进程内缓存（键 (z, x, y)），避免逐帧重复读盘/叠加
+_SAT_LABEL_MEM: dict = {}
+
 GAODE_TILE_URL = ("https://webrd0{s}.is.autonavi.com/appmaptile"
                   "?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}")
 GAODE_SAT_TILE_URL = ("https://webst0{s}.is.autonavi.com/appmaptile"
                       "?style=6&x={x}&y={y}&z={z}")
+# 卫星注记层：透明底 PNG，只有地名文字与路网（叠在卫星影像上）
+GAODE_SAT_LABEL_URL = ("https://webst0{s}.is.autonavi.com/appmaptile"
+                       "?style=8&x={x}&y={y}&z={z}")
 
 
 def _lonlat_to_webmerc_px(lon: float, lat: float, z: int) -> Tuple[float, float]:
@@ -105,8 +111,10 @@ def _wgs84_to_gcj02(lon: float, lat: float) -> Tuple[float, float]:
 
 
 def _fetch_tile(z: int, x: int, y: int, style: int = 8):
-    """下载一个地图瓦片，带磁盘缓存（style=8 标准 / 6 卫星，按样式分桶）。
-    返回 PIL Image 或 None。"""
+    """下载一个地图瓦片，带磁盘缓存，按样式分桶。返回 PIL Image 或 None。
+
+    style：8 标准地图（含地名）/ 6 卫星影像 / 7 卫星注记（透明底，只有地名与路网）
+    """
     # 标准图沿用旧的平铺缓存目录，避免已缓存瓦片重新下载
     cache_dir = TILE_CACHE_DIR if style == 8 else TILE_CACHE_DIR / f"s{style}"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -118,7 +126,12 @@ def _fetch_tile(z: int, x: int, y: int, style: int = 8):
             cache_file.unlink(missing_ok=True)
 
     s = (x + y) % 4 + 1
-    tpl = GAODE_TILE_URL if style == 8 else GAODE_SAT_TILE_URL
+    if style == 8:
+        tpl = GAODE_TILE_URL
+    elif style == 7:
+        tpl = GAODE_SAT_LABEL_URL
+    else:
+        tpl = GAODE_SAT_TILE_URL
     url = tpl.format(s=s, x=x, y=y, z=z)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
@@ -128,6 +141,41 @@ def _fetch_tile(z: int, x: int, y: int, style: int = 8):
         return Image.open(io.BytesIO(data)).convert("RGBA")
     except Exception:
         return None
+
+
+def _sat_label_zoomed(zl: int, z: int, x: int, y: int):
+    """取与 (z, x, y) 同一地理范围、缩放级别为 zl 的注记层，缩放到 256×256。
+
+    zl < z（文字图例调大）：取低级别注记瓦片里对应的一小块放大；
+    zl > z（文字图例调小）：拼 2^k×2^k 块更细的注记瓦片再缩小。
+    取不到（级别差过大 / 下载失败）时回退 z 级注记。
+    """
+    if zl == z:
+        return _fetch_tile(z, x, y, 7)
+    k = z - zl
+    if k > 3 or k < -2:
+        return _fetch_tile(z, x, y, 7)
+    if k > 0:
+        n = 1 << k
+        lx, ly = x >> k, y >> k
+        src = _fetch_tile(zl, lx, ly, 7)
+        if src is None:
+            return None
+        s = 256.0 / n
+        ox, oy = (x - (lx << k)) * s, (y - (ly << k)) * s
+        part = src.crop((int(round(ox)), int(round(oy)),
+                         int(round(ox + s)), int(round(oy + s))))
+        return part.resize((256, 256), Image.LANCZOS)
+    m = 1 << (-k)
+    big = Image.new("RGBA", (256 * m, 256 * m), (0, 0, 0, 0))
+    got = False
+    for i in range(m):
+        for j in range(m):
+            t = _fetch_tile(zl, x * m + i, y * m + j, 7)
+            if t is not None:
+                big.paste(t, (i * 256, j * 256))
+                got = True
+    return big.resize((256, 256), Image.LANCZOS) if got else None
 
 KML_NS = {"kml": "http://www.opengis.net/kml/2.2",
           "gx": "http://www.google.com/kml/ext/2.2"}
@@ -809,6 +857,45 @@ def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFo
     return ImageFont.load_default()
 
 
+# ── 地图「驴头」位置标记素材 ──
+DONKEY_AVATAR_PATH = Path(__file__).with_name("donkey_hiking_avatar_transparent.png")
+_donkey_avatar_cache: dict = {}
+_donkey_size_cache: dict = {}
+
+
+def _load_donkey_avatar():
+    """读取驴头素材（透明底，裁掉四周空白后缓存）。缺失时返回 None。"""
+    if "img" in _donkey_avatar_cache:
+        return _donkey_avatar_cache["img"]
+    icon = None
+    if DONKEY_AVATAR_PATH.exists():
+        try:
+            icon = Image.open(DONKEY_AVATAR_PATH).convert("RGBA")
+            bbox = icon.getbbox()
+            if bbox:
+                icon = icon.crop(bbox)
+        except OSError:
+            icon = None
+    _donkey_avatar_cache["img"] = icon
+    return icon
+
+
+def _donkey_marker(height: int):
+    """按目标高度取缩放好的驴头贴图（按尺寸缓存，避免逐帧缩放原图）。"""
+    icon = _load_donkey_avatar()
+    if icon is None or height <= 0:
+        return None
+    w = max(1, int(round(icon.width * height / icon.height)))
+    key = (w, int(height))
+    got = _donkey_size_cache.get(key)
+    if got is None:
+        got = icon.resize(key, Image.LANCZOS)
+        if len(_donkey_size_cache) > 64:
+            _donkey_size_cache.clear()
+        _donkey_size_cache[key] = got
+    return got
+
+
 # ─────────────────────── Renderer ───────────────────────
 
 class Renderer:
@@ -944,6 +1031,8 @@ class Renderer:
         # delta=+1 文字更小(更多地名) / 0 标准 / -1 较大 / -2 特大
         self.map_text_delta = 0
         self.map_arrow_size = 14               # 位置箭头基础长度(px，scale=1时)
+        # 位置标记样式：arrow 方向箭头（随运动方向转向）/ donkey 驴头（恒正立）
+        self.map_arrow_style = "arrow"
         # 朝向模式：False=正北朝上（地图不转，箭头指运动方向）；
         #           True=运动方向朝上（地图旋转使行进方向朝屏幕上方，指北针指示真北）
         self.map_heading_up = False
@@ -951,6 +1040,7 @@ class Renderer:
         # 轨迹前视距离(米)：0 = 显示完整轨迹；>0 只显示当前位置前方该距离内的轨迹
         self.map_traj_ahead_m = 0.0
         # 底图样式：standard 标准矢量(含地名标注) / satellite 卫星影像(纯地形)
+        #           satellite_labels 卫星影像 + 透明注记层(地名叠加)
         self.map_style = "standard"
         # 地图上轨迹样式：classic 紫红(同主画布配色) / contrast 白+红高对比
         self.map_traj_style = "contrast"
@@ -2322,8 +2412,37 @@ class Renderer:
 
     def _get_tile(self, z: int, x: int, y: int):
         """获取瓦片（带磁盘缓存；样式跟随 map_style），返回 PIL Image 或 None。"""
-        style = 6 if getattr(self, "map_style", "standard") == "satellite" else 8
-        return _fetch_tile(z, x, y, style)
+        style = getattr(self, "map_style", "standard")
+        if style == "satellite_labels":
+            tile = self._get_sat_label_tile(z, x, y)
+            if tile is not None:
+                return tile
+            style = "satellite"          # 注记层取不到时退回纯卫星影像
+        if style == "satellite":
+            return _fetch_tile(z, x, y, 6)
+        return _fetch_tile(z, x, y, 8)
+
+    def _get_sat_label_tile(self, z: int, x: int, y: int):
+        """卫星影像 + 透明注记层合成（内存缓存，避免逐帧重复读盘与叠加）。
+
+        影像固定取 z 级原生分辨率（放大重采样只会变糊）；注记层按「文字图例」
+        map_text_delta 取 z+delta 级再缩放到 z 级，使地名大小与标准底图一致。
+        """
+        delta = int(getattr(self, "map_text_delta", 0) or 0)
+        zl = max(3, min(18, z + delta))
+        key = (z, x, y, zl)
+        cached = _SAT_LABEL_MEM.get(key)
+        if cached is not None:
+            return cached
+        base = _fetch_tile(z, x, y, 6)
+        if base is None:
+            return None
+        label = _sat_label_zoomed(zl, z, x, y)
+        out = base if label is None else Image.alpha_composite(base, label)
+        if len(_SAT_LABEL_MEM) >= 64:    # 控制多进程下的常驻内存
+            _SAT_LABEL_MEM.clear()
+        _SAT_LABEL_MEM[key] = out
+        return out
 
     def _map_render_params(self):
         """返回 (显示 zoom z, 取瓦片的 zoom zf, zf 下需裁剪边长 span, 面板像素边长 panel)。
@@ -2339,9 +2458,11 @@ class Renderer:
         ss = int(getattr(self, "_ss", 1) or 1)
         panel_base = int(self.map_size * self.map_scale)
         z = max(3, min(18, int(self.map_zoom)))
-        # 卫星底图没有地名图例，map_text_delta 对它只会把瓦片放大后发虚/发块，
-        # 因此卫星样式固定取 z 级瓦片，保证 1:1 像素（最低清晰度损失）
-        if getattr(self, "map_style", "standard") == "satellite":
+        # 卫星影像放大后只会发虚/发块，因此卫星样式固定取 z 级瓦片保持 1:1；
+        # satellite_labels 的「文字图例」改由注记层单独取 z+delta 级实现
+        # （见 _get_sat_label_tile / _sat_label_zoomed），影像仍是原生分辨率
+        if getattr(self, "map_style", "standard") in ("satellite",
+                                                     "satellite_labels"):
             zf = z
         else:
             zf = max(3, min(18, z + int(self.map_text_delta)))
@@ -2616,13 +2737,25 @@ class Renderer:
                 la = ImageChops.multiply(la, mask)
             img.paste(layer, (mx, my), la)
 
-        # 当前位置标记（带运动方向箭头）
+        # 当前位置标记（方向箭头 / 驴头图标）
         cx_panel = mx + panel // 2
         cy_panel = my + panel // 2
         al = max(4, int(self.map_arrow_size * self.map_scale * ss))  # 箭头长度
         aw = max(2, int(al * 0.5))                              # 箭头半宽
 
-        if heading_up:
+        donkey = None
+        if getattr(self, "map_arrow_style", "arrow") == "donkey":
+            donkey = _donkey_marker(max(8, int(al * 2)))
+
+        if donkey is not None:
+            # 驴头恒正立：不随运动方向/地图旋转摆头，始终朝屏幕上方
+            px = cx_panel - donkey.width // 2
+            py = cy_panel - donkey.height // 2
+            if img.mode == "RGBA":
+                img.alpha_composite(donkey, (px, py))
+            else:
+                img.paste(donkey, (px, py), donkey)
+        elif heading_up:
             # 地图已转向，箭头恒指屏幕上方
             tip = (cx_panel, cy_panel - al)
             base1 = (cx_panel - aw, cy_panel + al * 0.4)

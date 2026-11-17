@@ -111,8 +111,12 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
 - Web 墨卡托投影（`_lonlat_to_webmerc_px`）；瓦片 URL `webrd0{s}.is.autonavi.com ... style=8`
 - 瓦片磁盘缓存 `%APPDATA%\KmlPath\tiles\`（{z}_{x}_{y}.png）
 - 文字图例大小：取 zoom+delta 级瓦片同范围裁剪再缩放（`map_text_delta`）
-  - **卫星底图（`map_style="satellite"`）忽略 `map_text_delta`**：卫星瓦片没有地名图例，delta=-1 只会把瓦片放大成 2×2 像素块
-- 地图形状：方形/圆形（alpha 遮罩裁剪，圆环描边）；运动方向箭头（绿填充白边三角，静止圆形），大小 4-80px
+  - **纯卫星底图（`map_style="satellite"`）忽略 `map_text_delta`**：卫星瓦片没有地名图例，delta=-1 只会把瓦片放大成 2×2 像素块
+  - **卫星含地名（`map_style="satellite_labels"`）**：影像固定取 z 级原生分辨率，注记层单独按 delta 取 z+delta 级
+    （`_sat_label_zoomed` 负责跨级裁剪/拼接后缩放到 256×256），两者 `alpha_composite` 后按 (z,x,y,zl) 缓存进
+    `_SAT_LABEL_MEM`；注记层下载失败时回退纯卫星影像。瓦片源 `webst0{s}...style=8`（透明底，只有地名+白色路网）
+- 地图形状：方形/圆形（alpha 遮罩裁剪，圆环描边）；位置标记默认运动方向箭头（绿填充白边三角，静止圆形），
+  可选驴头图标（`map_arrow_style="donkey"`，素材 `donkey_hiking_avatar_transparent.png`，恒正立），大小 4-80px
 - 地图面板不显示轨迹；缩放 3-18 默认 15
 - GUI 瓦片刷新：wheel/keyPress/scroll → 150ms 防抖 `_tile_timer`（防瓦片风暴）
 - 瓦片选取依赖 m11 与 scene rect，必须在 fitInView + _update_marker_scale 之后
