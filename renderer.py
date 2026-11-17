@@ -1150,7 +1150,7 @@ class Renderer:
         """逐秒心率抖动序列（种子 = 运动开始时间，多进程/多次渲染结果一致）。
 
         模型在平路匀速时会长时间不变，叠加这层抖动后读数每秒都在动；
-        相邻两秒至少差 2 bpm，保证成片里数值不会「定格」。
+        幅度 ±2 bpm、相邻两秒至少差 1 bpm，保证成片里数值不会「定格」。
         """
         seq = getattr(self, "_hr_jit", None)
         if seq is not None:
@@ -1160,13 +1160,13 @@ class Renderer:
         rng = random.Random(seed)
         seq, prev = [], 0.0
         for _ in range(n):
-            v = rng.uniform(-5.0, 5.0)
-            if abs(v - prev) < 2.0:
-                v = prev + (2.0 if v >= prev else -2.0)
-                if v > 5.0:
-                    v = prev - 2.0
-                elif v < -5.0:
-                    v = prev + 2.0
+            v = rng.uniform(-2.0, 2.0)
+            if abs(v - prev) < 1.0:
+                v = prev + (1.0 if v >= prev else -1.0)
+                if v > 2.0:
+                    v = prev - 1.0
+                elif v < -2.0:
+                    v = prev + 1.0
             seq.append(v)
             prev = v
         self._hr_jit = seq
@@ -1175,6 +1175,7 @@ class Renderer:
     def hr_display_at(self, t_abs: float) -> float:
         """当前秒的显示心率：模型曲线值 + 每秒抖动（秒内保持不变）。
 
+        先把时间取整到秒再取值，模型插值与抖动都按秒冻结，读数每秒只跳一次；
         按时间（而非点序号）插值，采样点稀疏时观感才与真实时间一致；
         起步平稳段（t_abs < hr_warmup_s）严格保持配置的起步心率、不抖动。
         """
@@ -1183,7 +1184,7 @@ class Renderer:
             return 0.0
         warm = max(0.0, float(self.hr_warmup_s))
         ct = self.cum_time
-        t = max(0.0, float(t_abs))
+        t = float(int(math.floor(max(0.0, float(t_abs)))))   # 按秒冻结，秒内不变
         hold = float(self.hr_start_bpm)
         if warm > 0 and t < warm:
             return hold                 # 起步阶段完全平稳
