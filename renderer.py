@@ -9,6 +9,7 @@ import copy
 import io
 import math
 import os
+import random
 import bisect
 import subprocess
 import sys
@@ -522,7 +523,8 @@ def compute_heart_rate(points: List[Point], speeds: List[float],
                        age: float = 35.0, rest: float = 62.0,
                        vo2max: float = 42.0, tau_up: float = HR_INERTIA_TAU_UP,
                        tau_down: float = HR_INERTIA_TAU_DOWN,
-                       alt_k: float = 0.0):
+                       alt_k: float = 0.0,
+                       start_bpm: float = 70.0, warmup_s: float = 60.0):
     """速度 + 坡度 → 模拟心率序列。
 
     返回 (hr_bpm, cum_beats, hr_max)：
@@ -537,6 +539,7 @@ def compute_heart_rate(points: List[Point], speeds: List[float],
       HR_ss = rest + %VO₂R × (HRmax - rest)
       HR_i = HR_{i-1} + (HR_ss - HR_{i-1})(1 - e^(-Δt/τ))，τ 上升/下降分开
       可选海拔项：HR_ss × (1 + alt_k × max(0, 海拔-1500)/1000)
+      起步 warmup_s 秒内固定在 start_bpm 保持平稳，之后才按惯性响应速度/坡度
     """
     n = len(points)
     hrmax = hr_max_of(age)
@@ -544,6 +547,8 @@ def compute_heart_rate(points: List[Point], speeds: List[float],
         return [], [], hrmax
     v = compute_speed_mps(points, speeds)
     hr = [0.0] * n
+    warm = max(0.0, float(warmup_s))
+    hold = max(rest * 0.9, min(0.96 * hrmax, float(start_bpm)))
     cur = float(rest)
     for i in range(n):
         s_m_min = v[i] * 60.0
@@ -553,10 +558,15 @@ def compute_heart_rate(points: List[Point], speeds: List[float],
         target = rest + frac * (hrmax - rest)
         if alt_k > 0 and elevations:
             target *= 1.0 + float(alt_k) * max(0.0, elevations[i] - 1500.0) / 1000.0
-        if i == 0:
-            cur = target          # 起步直接进入稳态，避免开头从静息缓慢爬升
+        if points[i][3] < warm:
+            cur = hold            # 起步阶段心率保持平稳
+        elif i == 0:
+            cur = target          # 无起步平稳时沿用起手即稳态
         else:
-            dt = max(0.0, points[i][3] - points[i - 1][3])
+            # 跨过起步边界的那一段只从边界开始积分，避免起步平稳被长期「吃掉」
+            prev_t = points[i - 1][3]
+            start_t = max(prev_t, warm)
+            dt = max(0.0, points[i][3] - start_t)
             tau = tau_up if target > cur else tau_down
             cur += (target - cur) * (1.0 - math.exp(-dt / max(1.0, tau)))
         hr[i] = min(0.96 * hrmax, max(rest * 0.9, cur))
@@ -566,6 +576,11 @@ def compute_heart_rate(points: List[Point], speeds: List[float],
         half = 4
         hr = [sum(hr[max(0, i - half):min(n, i + half + 1)])
               / (min(n, i + half + 1) - max(0, i - half)) for i in range(n)]
+    # 起步平稳段不受滑动均值影响（点数稀时均值会把后面的高值带进来）
+    if warm > 0:
+        for i in range(n):
+            if points[i][3] < warm:
+                hr[i] = hold
 
     beats = [0.0] * n
     for i in range(1, n):
@@ -1072,6 +1087,8 @@ class Renderer:
         self.hr_tau_up: float = HR_INERTIA_TAU_UP      # 心率上升时间常数（秒）
         self.hr_tau_down: float = HR_INERTIA_TAU_DOWN  # 心率下降时间常数（秒）
         self.hr_alt_k: float = 0.0           # 海拔修正系数（0 = 关闭）
+        self.hr_start_bpm: float = 70.0      # 起步平稳心率（bpm）
+        self.hr_warmup_s: float = 60.0       # 起步平稳时长（秒）
         # 心率卡外观（心跳声呐卡；ECG 样式共用卡底/边框/圆角）
         self.hr_card_bg_color: Tuple[int, int, int] = (14, 18, 26)
         self.hr_card_bg_alpha: float = 87.0          # 卡底不透明度（%）
@@ -1089,8 +1106,9 @@ class Renderer:
         self.hr_bpm: List[float] = []
         self.hr_beats: List[float] = []
         self.hr_max: float = hr_max_of(self.hr_age)
-        # 短仪表盘逐秒抖动覆盖值（None = 用模型曲线值）
+        # 短仪表盘逐秒抖动覆盖值（None = 用模型曲线 + 每秒抖动）
         self.hr_display: float | None = None
+        self._hr_jit: List[float] | None = None   # 逐秒抖动序列（种子=运动开始时间）
         self._hr_cache = None                # 静态底图缓存（卡底 + 网格 + 标题 + 区间条）
         self.hr_recompute()
 
@@ -1125,7 +1143,65 @@ class Renderer:
             [p[2] for p in self.points_smoothed],
             age=self.hr_age, rest=self.hr_rest, vo2max=self.hr_vo2max,
             tau_up=self.hr_tau_up, tau_down=self.hr_tau_down,
-            alt_k=self.hr_alt_k)
+            alt_k=self.hr_alt_k, start_bpm=self.hr_start_bpm,
+            warmup_s=self.hr_warmup_s)
+
+    def _hr_jitter_seq(self) -> List[float]:
+        """逐秒心率抖动序列（种子 = 运动开始时间，多进程/多次渲染结果一致）。
+
+        模型在平路匀速时会长时间不变，叠加这层抖动后读数每秒都在动；
+        相邻两秒至少差 2 bpm，保证成片里数值不会「定格」。
+        """
+        seq = getattr(self, "_hr_jit", None)
+        if seq is not None:
+            return seq
+        seed = int(self.meta.get("begin_ms", 0) or 0)
+        n = max(3600, int(math.ceil(self.total_wall_s)) + 60)
+        rng = random.Random(seed)
+        seq, prev = [], 0.0
+        for _ in range(n):
+            v = rng.uniform(-5.0, 5.0)
+            if abs(v - prev) < 2.0:
+                v = prev + (2.0 if v >= prev else -2.0)
+                if v > 5.0:
+                    v = prev - 2.0
+                elif v < -5.0:
+                    v = prev + 2.0
+            seq.append(v)
+            prev = v
+        self._hr_jit = seq
+        return seq
+
+    def hr_display_at(self, t_abs: float) -> float:
+        """当前秒的显示心率：模型曲线值 + 每秒抖动（秒内保持不变）。
+
+        按时间（而非点序号）插值，采样点稀疏时观感才与真实时间一致；
+        起步平稳段（t_abs < hr_warmup_s）严格保持配置的起步心率、不抖动。
+        """
+        hr = self.hr_bpm
+        if not hr:
+            return 0.0
+        warm = max(0.0, float(self.hr_warmup_s))
+        ct = self.cum_time
+        t = max(0.0, float(t_abs))
+        hold = float(self.hr_start_bpm)
+        if warm > 0 and t < warm:
+            return hold                 # 起步阶段完全平稳
+        n = len(hr)
+        idx = _find_idx_float(ct, t)
+        i = max(0, min(int(idx), n - 1))
+        f = max(0.0, idx - i)
+        if i >= n - 1:
+            base = float(hr[n - 1])
+        elif warm > 0 and ct[i] < warm < ct[i + 1]:
+            # 段内跨过起步边界：以 (warm, 起步心率) 作为左端插值
+            span = max(1e-6, ct[i + 1] - warm)
+            base = hold + (hr[i + 1] - hold) * min(1.0, (t - warm) / span)
+        else:
+            base = float(hr[i]) + (float(hr[i + 1]) - float(hr[i])) * f
+        seq = self._hr_jitter_seq()
+        tick = int(math.floor(t))
+        return max(40.0, base + seq[tick % len(seq)])
 
     # ── 多进程 pickle 支持 ──
     # _project 是闭包（不可 pickle）、PIL 字体含 C 指针（不可 pickle）：
@@ -1139,6 +1215,7 @@ class Renderer:
         state["font_title"] = None
         state["_elev_cache"] = None      # 静态底图缓存不随快照传输，子进程懒构建
         state["_hr_cache"] = None        # 心电卡静态底图同样不入快照
+        state["_hr_jit"] = None          # 逐秒抖动序列子进程懒构建
         return state
 
     def __copy__(self):
@@ -1187,7 +1264,8 @@ class Renderer:
         for _k, _d in (("hr_age", 35.0), ("hr_rest", 62.0), ("hr_vo2max", 42.0),
                        ("hr_tau_up", HR_INERTIA_TAU_UP),
                        ("hr_tau_down", HR_INERTIA_TAU_DOWN),
-                       ("hr_alt_k", 0.0)):
+                       ("hr_alt_k", 0.0),
+                       ("hr_start_bpm", 70.0), ("hr_warmup_s", 60.0)):
             setattr(self, _k, getattr(self, _k, _d))
         # 兼容旧快照：补齐心率卡外观属性
         for _k, _d in (("hr_card_bg_color", (14, 18, 26)),
@@ -2145,6 +2223,10 @@ class Renderer:
             beats += (self.hr_beats[i + 1] - beats) * f
         if getattr(self, "hr_display", None) is not None:
             hr = float(self.hr_display)
+        else:
+            ct = self.cum_time
+            t_abs = ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0)
+            hr = self.hr_display_at(t_abs)
 
         zone = hr_zone_index(hr, self.hr_max)
         zc = HR_ZONE_COLORS[zone]
@@ -2218,6 +2300,10 @@ class Renderer:
             beats += (self.hr_beats[i + 1] - beats) * f
         if getattr(self, "hr_display", None) is not None:
             hr = float(self.hr_display)
+        else:
+            ct = self.cum_time
+            t_abs = ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0)
+            hr = self.hr_display_at(t_abs)
 
         zc = HR_ZONE_COLORS[hr_zone_index(hr, self.hr_max)]
 

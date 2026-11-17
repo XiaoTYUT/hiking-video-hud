@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
-import random
 import subprocess
 import sys
 import tempfile
@@ -266,45 +264,13 @@ class DashboardHud:
         self.show_trajectory = True
         if layout and "show_trajectory" in layout:
             self.show_trajectory = bool(layout["show_trajectory"])
-        # 短仪表盘专用：心率每秒刷新一次，围绕模型值做确定性小幅抖动。
-        # 随机种子取轨迹开始时间，保证同一 KML 每次渲染结果一致（多进程也一致）。
-        self._hr_seed = (int(self.clock.begin.timestamp())
-                         if self.clock.begin.year >= 2000 else 0)
-
-    def _hr_jitter_seq(self) -> list[float]:
-        """逐秒抖动序列：确定性、相邻两秒至少相差 2 bpm，保证画面里每秒都在动。"""
-        seq = getattr(self, "_hr_jitter", None)
-        if seq is not None:
-            return seq
-        wall = float(getattr(self.clock, "wall_s", 0.0) or 0.0)
-        n = max(3600, int(math.ceil(wall)) + 60)
-        rng = random.Random(self._hr_seed)
-        seq, prev = [], 0.0
-        for _ in range(n):
-            v = rng.uniform(-5.0, 5.0)
-            if abs(v - prev) < 2.0:
-                v = prev + (2.0 if v >= prev else -2.0)
-                if v > 5.0:
-                    v = prev - 2.0
-                elif v < -5.0:
-                    v = prev + 2.0
-            seq.append(v)
-            prev = v
-        self._hr_jitter = seq
-        return seq
+        # 短仪表盘专用：心率每秒刷新一次（与完整仪表盘共用渲染层的实现，
+        # 抖动种子取运动开始时间，保证同一 KML 每次渲染结果一致、多进程也一致）
 
     def _hr_display(self, play_s: float, idx_f: float) -> float | None:
         """当前播放秒对应的显示心率：每秒换一个抖动值，秒内保持不变。"""
-        hr = self.r.hr_bpm
-        if not hr:
-            return None
-        i = max(0, min(int(idx_f), len(hr) - 1))
-        base = float(hr[i])
-        if i < len(hr) - 1:
-            base += (hr[i + 1] - base) * (idx_f - i)
-        seq = self._hr_jitter_seq()
-        tick = int(math.floor(play_s))
-        return max(40.0, base + seq[tick % len(seq)])
+        hr = self.r.hr_display_at(play_s)
+        return hr if hr and hr > 0 else None
 
     def frame(self, t_since_begin: float) -> Image.Image:
         r = self.r

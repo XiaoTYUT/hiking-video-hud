@@ -73,6 +73,8 @@ STYLE_GROUPS = [
         ("hr_tau_up", "心率上升常数", "num", 1, 300, 1, 0),
         ("hr_tau_down", "心率下降常数", "num", 1, 300, 1, 0),
         ("hr_alt_k", "海拔修正", "num", -2, 10, 0.1, 2),
+        ("hr_warmup_s", "起步平稳时长", "num", 0, 900, 5, 0),
+        ("hr_start_bpm", "起步心率", "num", 40, 160, 1, 0),
     ]),
     ("心率卡外观", [
         ("hr_card_bg_color", "卡片底色", "color"),
@@ -94,7 +96,7 @@ STYLE_GROUPS = [
 STYLE_KEYS = [item[0] for _, items in STYLE_GROUPS for item in items]
 
 HR_MODEL_KEYS = {"hr_age", "hr_rest", "hr_vo2max", "hr_tau_up",
-                 "hr_tau_down", "hr_alt_k"}
+                 "hr_tau_down", "hr_alt_k", "hr_start_bpm", "hr_warmup_s"}
 
 # 工程文件字段 → Renderer 属性名的特殊映射（其余同名直接赋值）
 STYLE_ALIASES = {"line_width": "trajectory_width"}

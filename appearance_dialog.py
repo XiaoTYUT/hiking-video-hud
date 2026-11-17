@@ -126,6 +126,7 @@ DEFAULTS = {
     "show_heart_card": True, "hr_card_style": "pulse",
     "hr_age": 35, "hr_rest": 62, "hr_vo2max": 42,
     "hr_tau_up": 40, "hr_tau_down": 100, "hr_alt_k": 0.0,
+    "hr_start_bpm": 70, "hr_warmup_s": 60,
     "hr_card_bg_color": (14, 18, 26), "hr_card_bg_alpha": 87,
     "hr_card_border_color": (255, 255, 255), "hr_card_border_alpha": 16,
     "hr_card_radius": 13, "hr_pulse_scale": 100, "hr_pulse_width": 1.8,

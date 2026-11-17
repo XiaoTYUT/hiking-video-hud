@@ -259,7 +259,13 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
   - ACSM 能耗：`S = 速度(m/min)`；`G = clamp(坡度%/100, -0.15, 0.35)`；`VO₂ = 3.5 + 0.1S + 1.8S·G`（下坡坡度项 ×0.6）。
   - `%VO₂R = clamp((VO₂-3.5)/(VO₂max-3.5), 0, 1) ^ 0.85`；`HRmax = 208 - 0.7×age`（Tanaka）。
   - `HR_ss = rest + %VO₂R×(HRmax-rest)`；一阶惯性 `HR += (HR_ss-HR)(1-e^(-Δt/τ))`，上升 τ=40s / 下降 τ=100s，Δt 用 `<when>` 真实间隔。
+  - 起步平稳：前 `hr_warmup_s` 秒（默认 60）心率固定为 `hr_start_bpm`（默认 70），之后才按惯性响应速度/坡度；
+    跨过边界的那一段只从边界开始积分，且平稳段不受 9 点滑动均值影响（采样点稀疏时均值会把后面的高值带进来）。
   - 9 点滑动均值后裁剪到 96% HRmax；可选海拔项 `HR_ss×(1+alt_k×max(0,海拔-1500)/1000)`，默认 0 关闭。
+- **每秒心跳抖动（2026-11-17）**：模型在平路匀速时会长时间不变，`hr_display_at(t)` 在模型值上叠加逐秒抖动 ——
+  种子取运动开始时间 `meta["begin_ms"]`（`random.Random(seed)`，相邻两秒至少差 2 bpm、幅度 ±5），
+  秒内保持不变、每秒换一个值；显示按 **时间** 而非点序号插值，起步平稳段严格等于 `hr_start_bpm` 且不抖动。
+  两种仪表盘共用这一份实现（`clip_hud._hr_display` 直接调用渲染层），多进程渲染结果一致。
 - 波形 / 脉冲相位来自预计算累计拍数 `cum_beats += HR·Δt/60`（`ecg_wave(u)` = P波+QRS主峰+T波；心跳声呐用 `u = cum_beats mod 1` 驱动双圈脉冲与心形缩放），**逐帧独立、无跨帧状态** → 多进程渲染每帧确定性一致（已用 pickle 副本逐像素验证）。
 - 区间：阈值 60/70/80/90% HRmax；Z1 #4C8DFF 热身 / Z2 #35C46B 有氧 / Z3 #FFC93C 耐力 / Z4 #FF8A2B 阈值 / Z5 #FF4757 无氧。绘制按 `HR_ZONE_COLORS[hr_zone_index(hr, hr_max)]` 取离散区间色（2026-11-04 按用户要求回退连续渐变），区间边界处硬切换。
 - 渲染：`_draw_heart_card` 分发 `_draw_heart_pulse` / `_draw_heart_ecg`；静态底图按 `(w,h,ss,style,卡底外观配置)` 缓存（`_hr_cache`，`__getstate__` 置 None），逐帧复制后叠加动态层再 alpha 合成；定位 `hr_card_pos` 内部 ×ss。

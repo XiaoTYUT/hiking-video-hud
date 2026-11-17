@@ -67,6 +67,7 @@ _PROJECT_FIELDS = (
     "progress_ring_pos", "ring_progress_color",
     "show_heart_card", "hr_card_style", "hr_card_w", "hr_card_h", "hr_card_pos",
     "hr_age", "hr_rest", "hr_vo2max", "hr_tau_up", "hr_tau_down", "hr_alt_k",
+    "hr_start_bpm", "hr_warmup_s",
     "hr_card_bg_color", "hr_card_bg_alpha",
     "hr_card_border_color", "hr_card_border_alpha", "hr_card_radius",
     "hr_pulse_scale", "hr_pulse_width", "hr_pulse_alpha", "hr_heart_scale",
@@ -3723,6 +3724,10 @@ class MainWindow(QMainWindow):
             "hr_tau_down": (self.renderer.hr_tau_down
                             if self.renderer else 100.0),
             "hr_alt_k": (self.renderer.hr_alt_k if self.renderer else 0.0),
+            "hr_start_bpm": (self.renderer.hr_start_bpm
+                             if self.renderer else 70.0),
+            "hr_warmup_s": (self.renderer.hr_warmup_s
+                            if self.renderer else 60.0),
             "hr_card_bg_color": (list(self.renderer.hr_card_bg_color)
                                  if self.renderer else [14, 18, 26]),
             "hr_card_bg_alpha": (self.renderer.hr_card_bg_alpha
