@@ -1749,7 +1749,7 @@ class SegmentDialog(QDialog):
         不自动修改任何值，仅标红并禁用「确定」，无法保存。
       - 轨迹进度（cuts）由轨迹预览点击决定，与时间独立。
       - 顶部「分段帧率」= 分段编辑的时间网格（每秒分成多少帧），
-        与主界面「时长 & 帧率」里的输出视频帧率完全独立、互不影响；
+        与主界面「输出设置」里的输出视频帧率完全独立、互不影响；
         改分段帧率时帧数不变，仅时分秒帧显示刷新；
         保存时 秒数 = 帧数 ÷ 分段帧率。
     段内仍按真实节奏线性压缩；段与段拼接连续。
@@ -1819,7 +1819,7 @@ class SegmentDialog(QDialog):
         self.spin_fps.setSuffix(" fps")
         self.spin_fps.setToolTip(
             "分段编辑的时间网格：每秒分成多少帧\n"
-            "与主界面「时长 & 帧率」的输出视频帧率相互独立，互不影响")
+            "与主界面「输出设置」的输出视频帧率相互独立，互不影响")
         self.spin_fps.valueChanged.connect(self._on_fps_changed)
         row_top.addWidget(self.spin_fps)
         row_top.addSpacing(24)
@@ -2540,22 +2540,9 @@ class MainWindow(QMainWindow):
         self._build_appearance_dialog()
         # 数据项显示：与 hud_style 里的定义保持一致
         self.PANEL_FIELDS = tuple(HS.PANEL_FIELD_NAMES)
-        # 时长 & 帧率（常用，留在外侧）
-        pg = QGroupBox("时长 & 帧率")
+        # 输出设置（视频时长由「分段设置」决定，这里只留输出相关参数）
+        pg = QGroupBox("输出设置")
         pf = QFormLayout(pg)
-        self.spin_duration = QSpinBox()
-        self.spin_duration.setRange(1, 3600); self.spin_duration.setValue(_num(self.settings, "duration", 20))
-        self.spin_duration.setSuffix(" s")
-        # 10× 自动：时长 = 轨迹总时长 ÷ 10，保证「视频进度 × 10 = 画面实际耗时」
-        self.chk_auto_duration = QCheckBox("10× 自动")
-        self.chk_auto_duration.setToolTip(
-            "勾选后时长自动取「轨迹总时长 ÷ 10」\n"
-            "这样视频第 1 秒对应轨迹 10 秒，严格 1:10\n"
-            "（不勾选时手动指定时长，压缩倍数可能不是整数）")
-        self.chk_auto_duration.setChecked(
-            bool(self.settings.get("auto_duration", True)))
-        self.chk_auto_duration.toggled.connect(self._on_auto_duration_toggled)
-        self.spin_duration.setEnabled(not self.chk_auto_duration.isChecked())
         self.spin_fps = QSpinBox()
         self.spin_fps.setRange(1, 60); self.spin_fps.setValue(_num(self.settings, "fps", 2))
         self.spin_fps.setSuffix(" fps")
@@ -2582,7 +2569,6 @@ class MainWindow(QMainWindow):
         self.lbl_out_size.setStyleSheet("color:#8fd0ff; font-weight:bold;")
         self.lbl_frames = QLabel()
         self._update_frames_label()
-        self.spin_duration.valueChanged.connect(self._update_frames_label)
         self.spin_fps.valueChanged.connect(self._update_frames_label)
         # 画布尺寸变化时同步刷新「输出尺寸」
         self.spin_width.valueChanged.connect(self._update_frames_label)
@@ -2590,19 +2576,13 @@ class MainWindow(QMainWindow):
         # 生成方式：只有「分段设置」这一种入口；不加分割点 = 整段
         self.btn_segments = QPushButton("✂️ 分段设置…")
         self.btn_segments.clicked.connect(self._open_segment_dialog)
-        self.lbl_seg_status = QLabel("未设置（按「时长」生成整段）")
+        self.lbl_seg_status = QLabel("未设置（点「分段设置」填写截止时间）")
         self.lbl_seg_status.setWordWrap(True)
         seg_row = QHBoxLayout()
         seg_row.addWidget(self.btn_segments)
         seg_row.addWidget(self.lbl_seg_status, 1)
         _seg_w = QWidget(); _seg_w.setLayout(seg_row)
         pf.addRow("生成方式", _seg_w)
-        dur_row = QHBoxLayout()
-        dur_row.setContentsMargins(0, 0, 0, 0)
-        dur_row.addWidget(self.spin_duration, 1)
-        dur_row.addWidget(self.chk_auto_duration)
-        _dur_w = QWidget(); _dur_w.setLayout(dur_row)
-        pf.addRow("时长", _dur_w)
         pf.addRow("帧率", self.spin_fps)
         pf.addRow("输出倍率", self.combo_render_scale)
         pf.addRow("输出尺寸", self.lbl_out_size)
@@ -2644,8 +2624,7 @@ class MainWindow(QMainWindow):
             total = int(round(sum(segs[1]) * self.spin_fps.value()))
             self.lbl_frames.setText(f"总帧数: {total}（按分段时长）")
         else:
-            total = self.spin_duration.value() * self.spin_fps.value()
-            self.lbl_frames.setText(f"总帧数: {total}")
+            self.lbl_frames.setText("总帧数: 待设置（在「分段设置」里填截止时间）")
         # 输出实际像素尺寸 = 画布 × 倍率；窄画布倍率=1 时给出提示
         rs = int(self.combo_render_scale.currentData() or 1)
         ow, oh = self._cw * rs, self._ch * rs
@@ -2657,42 +2636,20 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_out_size.setToolTip("")
 
-    def _auto_duration_seconds(self) -> int:
-        """10× 自动时长：轨迹总时长（when 轴）÷ 10，向下取整到秒。"""
+    def _default_duration_seconds(self) -> int:
+        """分段设置里「整段」默认截止时长：轨迹总时长 ÷ 10（1:10 压缩）。
+
+        主界面不再单独配时长，视频长度只由「分段设置」决定；新建/清空分段时
+        用这个值作为默认截止时间，用户可在分段对话框里改。
+        """
         if self.renderer is None:
-            return 0
+            return 20
+        if self.renderer.segments:
+            return max(1, int(round(sum(self.renderer.segments[1]))))
         span = float(getattr(self.renderer, "when_span_s", 0.0) or 0.0)
         if span <= 0:
-            return 0
+            return 20
         return max(1, min(3600, int(round(span / 10.0))))
-
-    def _apply_auto_duration(self):
-        """勾选「10× 自动」时，把时长同步为 轨迹总时长 ÷ 10。"""
-        if not self.chk_auto_duration.isChecked():
-            return
-        if self.renderer is not None and self.renderer.segments:
-            return   # 有分段数据时总时长由各段决定，自动时长不参与
-        d = self._auto_duration_seconds()
-        if d <= 0 or d == self.spin_duration.value():
-            return
-        self.spin_duration.blockSignals(True)
-        self.spin_duration.setValue(d)
-        self.spin_duration.blockSignals(False)
-        self._update_frames_label()
-
-    def _sync_duration_enabled(self):
-        """有分段数据时总时长由各段决定，主界面「时长」不可用。"""
-        has_seg = bool(self.renderer.segments) if self.renderer else False
-        self.spin_duration.setEnabled(
-            not has_seg and not self.chk_auto_duration.isChecked())
-        self.spin_duration.setToolTip(
-            "视频总时长由「分段设置」里各段截止时间之和决定" if has_seg else "")
-
-    def _on_auto_duration_toggled(self, on: bool):
-        self.settings["auto_duration"] = bool(on)
-        save_global_settings(self.settings)
-        self._apply_auto_duration()
-        self._sync_duration_enabled()
 
     def _open_segment_dialog(self):
         """打开分段设置对话框（非 modal，主窗口可继续操作）；
@@ -2705,7 +2662,7 @@ class MainWindow(QMainWindow):
             self._seg_dlg.raise_()
             self._seg_dlg.activateWindow()
             return
-        dlg = SegmentDialog(self.renderer, self.spin_duration.value(),
+        dlg = SegmentDialog(self.renderer, self._default_duration_seconds(),
                             self._seg_fps, self._seg_traj_style, self)
         dlg.finished.connect(self._on_seg_dlg_finished)
         self._seg_dlg = dlg           # 防止被 GC
@@ -2738,8 +2695,7 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_seg_status.setText(f"整段 · 共 {total:.2f} s")
         else:
-            self.lbl_seg_status.setText("未设置（按「时长」生成整段）")
-        self._sync_duration_enabled()
+            self.lbl_seg_status.setText("未设置（点「分段设置」填写截止时间）")
         self._update_frames_label()
 
     # ── 外观与仪表配置（与短视频仪表盘共用同一个窗口）──
@@ -3133,12 +3089,7 @@ class MainWindow(QMainWindow):
                 pass
             self.spin_width.blockSignals(False)
             self.spin_height.blockSignals(False)
-        # 时长 / 帧率 / 输出倍率 / 分段设置（新建工程沿用上次长仪表盘参数）
-        dur = s.get("duration")
-        if dur is not None:
-            self.spin_duration.blockSignals(True)
-            self.spin_duration.setValue(max(1, min(3600, int(dur))))
-            self.spin_duration.blockSignals(False)
+        # 帧率 / 输出倍率 / 分段设置（新建工程沿用上次长仪表盘参数）
         fps = s.get("fps")
         if fps is not None:
             self.spin_fps.blockSignals(True)
@@ -3470,8 +3421,6 @@ class MainWindow(QMainWindow):
             f"爬升: {self.renderer.cum_ascent[-1]:.1f} m  |  "
             f"时长: {format_duration(self.renderer.total_active_s)}"
         )
-        # 勾了「10× 自动」时，按新轨迹总时长刷新输出时长
-        self._apply_auto_duration()
 
     def on_reset_layout(self):
         if self.current_kml_path is None:
@@ -3571,8 +3520,6 @@ class MainWindow(QMainWindow):
     def on_render(self):
         if self.renderer is None:
             return
-        # 勾了「10× 自动」时，渲染前再按当前轨迹校准一次时长
-        self._apply_auto_duration()
         # 渲染前边界检查：超出画布的内容会被裁掉，提前提醒并可一键适配
         if not self._check_and_fix_bounds():
             return
@@ -3599,7 +3546,7 @@ class MainWindow(QMainWindow):
         self.btn_abort.setEnabled(True)          # 渲染中允许终止
         self.progress.setValue(0)
         fps = self.spin_fps.value()
-        dur = self.spin_duration.value()
+        dur = self._default_duration_seconds()
         rscale = self.combo_render_scale.currentData() or 1
         self.worker = RenderWorker(self.renderer, out_path, fps, dur, rscale)
         self.worker.progress.connect(
@@ -3667,7 +3614,6 @@ class MainWindow(QMainWindow):
                             if self.renderer else [100, 240, 120]),
             "end_color": (list(self.renderer.end_color)
                           if self.renderer else [240, 80, 80]),
-            "duration": self.spin_duration.value(),
             "fps": self.spin_fps.value(),
             "seg_fps": self._seg_fps,
             "seg_traj_style": self._seg_traj_style,
