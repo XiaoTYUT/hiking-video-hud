@@ -60,20 +60,31 @@ def _font(px: float, bold: bool = False):
 
 def _outlined_text(painter, text, rect, color, font, o: int = 1,
                    outline=(0, 0, 0, 255)):
-    """黑边描边文字：Qt 无原生描边，用 8 方向偏移近似（o=描边半径 px）。
+    """黑边描边文字：字形转 QPainterPath，用圆角粗笔描边再填充。
 
-    调用方 paint_gauge 已在外层做超采样（1× 输出 3×、2× 输出 2×），
-    这里按放大后的 o 偏移绘制，缩小后描边边缘会被平滑，不会出现明显阶梯。
+    旧实现用 8 方向偏移反复 drawText 近似描边，外缘是 8 个小圆拼出来的
+    多边形，小字号（如「坡度」标签）放大后描边会显得结块/毛刺；改成矢量
+    路径描边后外缘连续平滑，缩放（超采样缩回）时不再有阶梯。
+    定位与 drawText(rect, AlignCenter) 一致，不影响原有排版。
     """
     from PyQt5.QtCore import Qt
-    from PyQt5.QtGui import QColor
-    painter.setFont(font)
-    painter.setPen(QColor(*outline))
-    for dx, dy in ((-o, 0), (o, 0), (0, -o), (0, o),
-                   (-o, -o), (-o, o), (o, -o), (o, o)):
-        painter.drawText(rect.translated(dx, dy), Qt.AlignCenter, text)
-    painter.setPen(color)
-    painter.drawText(rect, Qt.AlignCenter, text)
+    from PyQt5.QtGui import QColor, QFontMetrics, QPainterPath, QPen
+
+    fmt = QFontMetrics(font)
+    # AlignCenter 的基线位置：水平居中 + 行高（ascent/descent）垂直居中
+    x = rect.center().x() - fmt.horizontalAdvance(text) / 2.0
+    y = rect.center().y() + (fmt.ascent() - fmt.descent()) / 2.0
+    path = QPainterPath()
+    path.addText(x, y, font, text)
+
+    pen = QPen(QColor(*outline))
+    pen.setWidthF(2.0 * o)
+    pen.setJoinStyle(Qt.RoundJoin)
+    pen.setCapStyle(Qt.RoundCap)
+    painter.setPen(pen)
+    painter.setBrush(Qt.NoBrush)
+    painter.drawPath(path)          # 描边（外半圈露在字形外）
+    painter.fillPath(path, color)   # 填充字形（盖掉描边的内半圈）
 
 
 def _brightness(r) -> float:

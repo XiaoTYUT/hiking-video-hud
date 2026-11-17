@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import io
 import math
 import os
@@ -1663,8 +1664,12 @@ class Renderer:
         """
         key = self._elev_profile_cache_key(ss)
         cache = getattr(self, "_elev_cache", None)
-        if cache is not None and cache[0] == key:
-            return cache[1], cache[2], cache[3]
+        # 缓存按 ss 分档（dict）：内部超采样会用 ss×aa 另建一份高倍底图，
+        # 两档同时保留，避免每帧在 1× / 3× 之间来回重建
+        if isinstance(cache, dict):
+            ent = cache.get(ss)
+            if ent is not None and ent[0] == key:
+                return ent[1], ent[2], ent[3]
 
         pw = max(1, int(round(self.elev_profile_w * ss)))
         ph = max(1, int(round(self.elev_profile_h * ss)))
@@ -1744,8 +1749,47 @@ class Renderer:
                 fill=(255, 255, 255, 160), font=axis_font,
                 stroke_width=ast, stroke_fill=(0, 0, 0, 160))
 
-        self._elev_cache = (key, layer, xs, ys)
+        if not isinstance(cache, dict):
+            self._elev_cache = cache = {}
+        cache[ss] = (key, layer, xs, ys)
+        while len(cache) > 4:                 # 最多保 4 档，防止缓存无限增长
+            cache.pop(next(iter(cache)))
         return layer, xs, ys
+
+    @staticmethod
+    def _blit_clipped(img: Image.Image, layer: Image.Image,
+                      pos: Tuple[float, float], ss: int) -> None:
+        """把图层按 1× 坐标 pos（内部 ×ss）叠到 img 上，越界部分自动裁剪。"""
+        px = int(round(pos[0] * ss))
+        py = int(round(pos[1] * ss))
+        left, top = max(0, px), max(0, py)
+        right = min(img.width, px + layer.width)
+        bottom = min(img.height, py + layer.height)
+        if right > left and bottom > top:
+            img.alpha_composite(
+                layer.crop((left - px, top - py, right - px, bottom - py)),
+                (left, top))
+
+    def _elev_aa_layer(self, idx_f: float, ss: int, aa: int) -> Image.Image:
+        """在 ss×aa 倍画布上绘制海拔图，再 LANCZOS 缩回 ss 倍（抗锯齿）。
+
+        PIL 的 ImageDraw 没有抗锯齿，1× 输出时曲线/圆点/文字/边框全是硬边；
+        放大 aa 倍绘制后平滑缩小即可消除（不改变面板尺寸与布局比例）。
+        """
+        pw = max(1, int(round(self.elev_profile_w * ss)))
+        ph = max(1, int(round(self.elev_profile_h * ss)))
+        wi = max(2, int(round(self.elev_profile_w * ss * aa)))
+        hi = max(2, int(round(self.elev_profile_h * ss * aa)))
+        # 底图缓存与浅拷贝共享：高倍底图只建一次，后续帧直接复用
+        if not isinstance(getattr(self, "_elev_cache", None), dict):
+            self._elev_cache = {}
+        prev = copy.copy(self)
+        prev._ss = ss * aa
+        prev.elev_profile_pos = (0.0, 0.0)
+        prev._elev_aa = True
+        layer = Image.new("RGBA", (wi, hi), (0, 0, 0, 0))
+        prev._draw_elev_profile(layer, ImageDraw.Draw(layer), idx_f)
+        return layer.resize((pw, ph), Image.LANCZOS)
 
     def _draw_elev_profile(self, img: Image.Image, d: ImageDraw.ImageDraw,
                            idx_f: float) -> None:
@@ -1754,6 +1798,17 @@ class Renderer:
         if n < 2:
             return
         ss = int(getattr(self, "_ss", 1) or 1)
+
+        # 内部超采样：aa 倍画布绘制后平滑缩回（_elev_aa 防递归）。
+        # 面板很大时跳过：超采样耗时随面积增长，此时 1px 锯齿的视觉占比也很小
+        aa = 3 if ss <= 1 else (2 if ss == 2 else 1)
+        if aa > 1 and not getattr(self, "_elev_aa", False):
+            if (self.elev_profile_w * ss * aa
+                    * self.elev_profile_h * ss * aa) <= 1_500_000:
+                self._blit_clipped(img, self._elev_aa_layer(idx_f, ss, aa),
+                                   self.elev_profile_pos, ss)
+                return
+
         base, xs, ys = self._elev_profile_base(ss)
         pw, ph = base.size
         L = elev_profile_layout(pw, ph)
@@ -1832,15 +1887,7 @@ class Renderer:
                 stroke_width=stroke, stroke_fill=(0, 0, 0, 200))
 
         # 5) 叠到输出画布（裁剪到画布内，允许面板拖出边界一部分）
-        px = int(round(self.elev_profile_pos[0] * ss))
-        py = int(round(self.elev_profile_pos[1] * ss))
-        left, top = max(0, px), max(0, py)
-        right = min(img.width, px + pw)
-        bottom = min(img.height, py + ph)
-        if right > left and bottom > top:
-            img.alpha_composite(
-                layer.crop((left - px, top - py, right - px, bottom - py)),
-                (left, top))
+        self._blit_clipped(img, layer, self.elev_profile_pos, ss)
 
     # ── 模拟心电卡 ──
 
@@ -2392,6 +2439,27 @@ class Renderer:
         # 浮点 idx → lon/lat 线性插值（地图中心平滑，不跳整点）
         lon0, lat0 = self._interp_lonlat(idx_f)
         ss = int(getattr(self, "_ss", 1) or 1)
+
+        # 内部超采样：瓦片圆遮罩、轨迹折线、箭头、边框、指北针都是 ImageDraw
+        # 硬边绘制。整个面板在 ss×aa 画布上画完再 LANCZOS 缩回 ss 倍，
+        # 边缘被平滑（_map_aa 防递归；z/zf/span 不变，地理范围与图例大小一致）。
+        # 面板本身就很大（放大过）时跳过：耗时随面积增长，锯齿占比已很小
+        aa = 2 if ss <= 2 else 1
+        if aa > 1 and not getattr(self, "_map_aa", False):
+            _z, _zf, _span, panel = self._map_render_params()
+            if panel * aa <= 1200:
+                prev = copy.copy(self)
+                prev._ss = ss * aa
+                prev.map_pos = (0.0, 0.0)
+                prev._map_aa = True
+                _z2, _zf2, _span2, inner = prev._map_render_params()
+                # 右/下各多留 1 个输出像素：面板边框描在 panel 边上，不能裁掉
+                layer = Image.new("RGBA", (inner + aa, inner + aa),
+                                  (0, 0, 0, 0))
+                prev._draw_map(layer, ImageDraw.Draw(layer), idx)
+                out = layer.resize((panel + 1, panel + 1), Image.LANCZOS)
+                self._blit_clipped(img, out, self.map_pos, ss)
+                return
 
         # z/zf/span/panel 统一由 _map_render_params 给出（已含超采样调整）
         z, zf, span, panel = self._map_render_params()
