@@ -15,13 +15,13 @@ from pathlib import Path
 
 from PIL import Image
 from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPainter, QPen
+from PyQt5.QtGui import QColor, QImage, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QHBoxLayout,
                              QLabel, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox,
-                             QPushButton, QProgressBar, QSlider, QSpinBox,
-                             QTextEdit, QVBoxLayout, QWidget)
+                             QPushButton, QProgressBar, QShortcut, QSlider,
+                             QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -416,8 +416,12 @@ class HudEditor(QMainWindow):
         self.lbl_kml.setWordWrap(True)
         self.lbl_kml.setStyleSheet("color:#8b96a6;font-size:12px")
         self.list_clips = QListWidget()
+        self.list_clips.setToolTip("单击预览，Delete 从列表移除（不删除原文件）")
         self.list_clips.currentRowChanged.connect(self._pick_clip)
         self.list_clips.itemDoubleClicked.connect(self._open_clip_external)
+        self.delete_clip_shortcut = QShortcut(QKeySequence.Delete, self.list_clips)
+        self.delete_clip_shortcut.setContext(Qt.WidgetShortcut)
+        self.delete_clip_shortcut.activated.connect(self._delete_selected_clip)
         row = QHBoxLayout()
         btn_all = QPushButton("全选")
         btn_all.clicked.connect(lambda: self._check_all(True))
@@ -1014,6 +1018,29 @@ class HudEditor(QMainWindow):
         path = self.clips[row].path
         self.log.append(f"用系统播放器打开：{path.name}")
         os.startfile(str(path))
+
+    def _delete_selected_clip(self) -> None:
+        """从当前列表移除选中片段，不删除磁盘上的原视频。"""
+        row = self.list_clips.currentRow()
+        if not (0 <= row < len(self.clips)):
+            return
+        clip = self.clips.pop(row)
+        self.list_clips.blockSignals(True)
+        self.list_clips.takeItem(row)
+        next_row = min(row, len(self.clips) - 1)
+        if self.clips:
+            self.list_clips.setCurrentRow(next_row)
+        self.list_clips.blockSignals(False)
+
+        if self.clips:
+            self._pick_clip(next_row)
+        else:
+            self.hud = None
+            self.base_frame = None
+            self.canvas.reset()
+            if getattr(self, "appearance_dlg", None) is not None:
+                self.appearance_dlg.refresh_from_renderer()
+        self.log.append(f"已从列表移除：{clip.path.name}（原文件未删除）")
 
     def _pick_clip(self, row: int) -> None:
         if row < 0 or row >= len(self.clips):
