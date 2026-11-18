@@ -716,6 +716,8 @@ class HudEditor(QMainWindow):
         return Path(recent[0]).parent if recent else Path.home()
 
     def _reset_project(self) -> None:
+        # 清场前快照当前配置，确保未单独点保存的输出参数也能被新工程继承。
+        self._save_short_defaults()
         self.folder = None
         self.kml = None
         self.clips = []
@@ -779,11 +781,11 @@ class HudEditor(QMainWindow):
             "layouts": self.layouts,
         }
 
-    def _save_short_defaults(self) -> None:
+    def _save_short_defaults(self) -> Path | None:
         """存一份「上一次短视频仪表盘配置」，新建工程时直接沿用。"""
         if self.hud is None:
-            return
-        HS.save_dashboard_defaults("short", self._short_defaults_data())
+            return None
+        return HS.save_dashboard_defaults("short", self._short_defaults_data())
 
     def _open_project(self) -> None:
         start = (self.project_path.parent if self.project_path
@@ -827,7 +829,11 @@ class HudEditor(QMainWindow):
         self._remember(path)
         self._update_title()
         self.log.append(f"已保存工程：{path}")
-        self._save_short_defaults()
+        defaults_path = self._save_short_defaults()
+        if defaults_path:
+            self.log.append(f"全局默认配置已更新：{defaults_path}")
+        else:
+            self.log.append("全局默认配置保存失败（工程文件已保存）")
 
     def _restore_last_project(self) -> None:
         try:

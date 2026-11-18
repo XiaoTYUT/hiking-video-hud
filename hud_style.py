@@ -107,8 +107,10 @@ STYLE_SKIP = {"version", "kml_path", "canvas", "duration", "fps", "seg_fps",
               "seg_traj_style", "segments", "render_scale",
               "show_map", "map", "trajectory", "panel", "key_nodes"}
 
-STYLE_DEFAULTS_PATH = (Path(os.environ.get("APPDATA", "")) / "KmlPath"
-                       / "style_defaults.json")
+_appdata = os.environ.get("APPDATA")
+CONFIG_DIR = (Path(_appdata) / "KmlPath" if _appdata
+              else Path.home() / ".config" / "kml_path")
+STYLE_DEFAULTS_PATH = CONFIG_DIR / "style_defaults.json"
 
 # 两种仪表盘各自的「上一次配置」：新建工程时直接沿用同类仪表盘的最后参数
 LONG_DEFAULTS_PATH = STYLE_DEFAULTS_PATH.with_name("long_dashboard_defaults.json")
@@ -133,16 +135,26 @@ def load_dashboard_defaults(kind: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_dashboard_defaults(kind: str, data: dict) -> None:
+def save_dashboard_defaults(kind: str, data: dict) -> Path | None:
     """把当前仪表盘的配置存成同类仪表盘下次新建工程的默认值。"""
     clean = {k: v for k, v in data.items() if k not in _DASHBOARD_BOUND_KEYS}
+    layouts = data.get("layouts")
+    if isinstance(layouts, dict):
+        # 短仪表盘把各画幅配置嵌在 layouts 里，同样不能带走轨迹绑定项。
+        clean["layouts"] = {
+            ratio: ({k: v for k, v in layout.items()
+                     if k not in _DASHBOARD_BOUND_KEYS}
+                    if isinstance(layout, dict) else layout)
+            for ratio, layout in layouts.items()
+        }
     try:
         path = _dashboard_defaults_path(kind)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(clean, ensure_ascii=False, indent=2),
                         encoding="utf-8")
+        return path
     except OSError:
-        pass
+        return None
 
 
 def apply_style(r, cfg: dict, overlay: bool = False,
