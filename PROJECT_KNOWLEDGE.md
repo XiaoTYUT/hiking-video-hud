@@ -105,10 +105,11 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
 - 起终点标记 r=14 白边；位置光晕三层 (22/16/10, alpha 60/120/180)
 - **轨迹实时位置标记（2026-11-18）**：`position_style` = `donkey`（默认，驴头图标，复用地图的
   `_donkey_marker` 素材缓存，**恒正立不旋转**）/ `dot`（原红点光晕）；`position_size` 驴头高度默认 48px
-  （16-200 可调，随 trajectory_scale/超采样等比）；在 `_draw_track_layer` 2c 段**最后绘制 = 最顶层**，
+  （16-800 可调，随 trajectory_scale/超采样等比）；在 `_draw_track_layer` 2c 段**最后绘制 = 最顶层**，
   盖住轨迹线、起终点与关键节点文字；`paste` 贴图支持画布边缘负坐标裁剪。
   **GUI 主画布预览**（`_rebuild_position_preview`，2026-11-18 补）：驴头 QGraphicsPixmapItem 显示在
   **轨迹起点**（= 视频首帧位置），作为 trajectory_item 子项跟随拖拽/缩放，z=10 盖在节点标签之上；
+  **子项坐标必须用 `base_projected`**，用 `get_projected()`（已含 offset/scale）会二次变换导致脱轨；
   改 position_style/position_size/trajectory_scale 即时重建，节点或投影重建时一并刷新；
   dot 光晕半径除以 trajectory_item.scale() 补偿（视频里光晕不随轨迹缩放）；
   删除旧项用 try/except RuntimeError（可能已随轨迹子项被移除）

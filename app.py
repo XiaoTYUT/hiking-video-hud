@@ -2932,7 +2932,9 @@ class MainWindow(QMainWindow):
         self._position_preview = []
         if not self.renderer or not self.trajectory_item:
             return
-        x, y = self.renderer.get_projected()[0]
+        # 子项坐标 = base_projected（轨迹 path 也是用它建的），
+        # 不能用 get_projected()：它已含 trajectory_offset/scale，会二次变换导致脱轨
+        x, y = self.renderer.base_projected[0]
         if getattr(self.renderer, "position_style", "donkey") == "donkey":
             icon = _donkey_marker(max(8, int(round(self.renderer.position_size))))
             if icon is not None:
