@@ -39,7 +39,8 @@ from renderer import (Renderer, format_duration, format_pace,
                       _webmerc_px_to_lonlat,
                       GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
                       gauge_footprint,
-                      ring_footprint, RING_PROGRESS_DEFAULT)
+                      ring_footprint, RING_PROGRESS_DEFAULT,
+                      _donkey_marker)
 from gauge_paint import paint_gauge
 import hud_style as HS
 from appearance_dialog import AppearanceDialog
@@ -2729,6 +2730,7 @@ class MainWindow(QMainWindow):
         elif attr == "trajectory_scale" and self.trajectory_item is not None:
             self.trajectory_item.setScale(r.trajectory_scale)
             self.trajectory_item._sync()
+            self._rebuild_position_preview()
         elif attr == "map_scale" and self.map_item is not None:
             self.map_item._s = r.map_scale
             size = r.map_size * r.map_scale
@@ -2741,6 +2743,8 @@ class MainWindow(QMainWindow):
             self._refresh_start_end_dots()
         if attr == "node_radius":
             self._rebuild_node_items()
+        if attr in ("position_style", "position_size"):
+            self._rebuild_position_preview()
         if attr in ("hr_card_bg_color", "hr_card_bg_alpha",
                     "hr_card_border_color", "hr_card_border_alpha",
                     "hr_card_radius", "hr_card_style") \
@@ -2911,7 +2915,54 @@ class MainWindow(QMainWindow):
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
             self._node_items.extend([dot, bg, label])
+        self._rebuild_position_preview()
         self.scene.update()
+
+    def _rebuild_position_preview(self):
+        """主画布上的实时位置标记预览（驴头/红点光晕）。
+
+        显示在轨迹起点（= 视频首帧位置），作为轨迹子项跟随拖拽与缩放；
+        z=10 保证盖在轨迹线与关键节点文字之上，调大小时所见即所得。
+        """
+        for it in getattr(self, "_position_preview", []):
+            try:
+                self.scene.removeItem(it)
+            except RuntimeError:
+                pass            # 已随轨迹子项一并删除
+        self._position_preview = []
+        if not self.renderer or not self.trajectory_item:
+            return
+        x, y = self.renderer.get_projected()[0]
+        if getattr(self.renderer, "position_style", "donkey") == "donkey":
+            icon = _donkey_marker(max(8, int(round(self.renderer.position_size))))
+            if icon is not None:
+                buf = BytesIO()
+                icon.save(buf, format="PNG")
+                pm = QPixmap()
+                pm.loadFromData(buf.getvalue())
+                item = QGraphicsPixmapItem(pm, self.trajectory_item)
+                item.setTransformationMode(Qt.SmoothTransformation)
+                item.setOffset(x - pm.width() / 2, y - pm.height() / 2)
+                item.setZValue(10)
+                item.setAcceptedMouseButtons(Qt.NoButton)
+                item.setFlag(QGraphicsItem.ItemIsSelectable, False)
+                self._position_preview.append(item)
+                return
+        # 红点光晕：视频里光晕半径不随 trajectory_scale，这里除以 scale 补偿
+        ts = self.trajectory_item.scale() or 1.0
+        for rr, a in [(22, 60), (16, 120), (10, 180),
+                      (6, 255), (4, 255)]:
+            rg = rr / ts
+            e = QGraphicsEllipseItem(x - rg, y - rg, 2 * rg, 2 * rg,
+                                     self.trajectory_item)
+            color = ((255, 80, 80, a) if rr > 6 else
+                     (255, 255, 255, 255) if rr == 6 else (255, 60, 60, 255))
+            e.setBrush(QBrush(QColor(*color)))
+            e.setPen(QPen(Qt.NoPen))
+            e.setZValue(10)
+            e.setAcceptedMouseButtons(Qt.NoButton)
+            e.setFlag(QGraphicsItem.ItemIsSelectable, False)
+            self._position_preview.append(e)
 
     def _on_size_changed(self):
         self._cw = self.spin_width.value()

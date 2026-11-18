@@ -106,7 +106,12 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
 - **轨迹实时位置标记（2026-11-18）**：`position_style` = `donkey`（默认，驴头图标，复用地图的
   `_donkey_marker` 素材缓存，**恒正立不旋转**）/ `dot`（原红点光晕）；`position_size` 驴头高度默认 48px
   （16-200 可调，随 trajectory_scale/超采样等比）；在 `_draw_track_layer` 2c 段**最后绘制 = 最顶层**，
-  盖住轨迹线、起终点与关键节点文字；`paste` 贴图支持画布边缘负坐标裁剪。GUI 主画布本无实时位置预览，无需同步
+  盖住轨迹线、起终点与关键节点文字；`paste` 贴图支持画布边缘负坐标裁剪。
+  **GUI 主画布预览**（`_rebuild_position_preview`，2026-11-18 补）：驴头 QGraphicsPixmapItem 显示在
+  **轨迹起点**（= 视频首帧位置），作为 trajectory_item 子项跟随拖拽/缩放，z=10 盖在节点标签之上；
+  改 position_style/position_size/trajectory_scale 即时重建，节点或投影重建时一并刷新；
+  dot 光晕半径除以 trajectory_item.scale() 补偿（视频里光晕不随轨迹缩放）；
+  删除旧项用 try/except RuntimeError（可能已随轨迹子项被移除）
 - **绘制层级（render_frame，ImageDraw 是替换语义、后画者胜）**：轨迹 → 起终点 → 关键节点(点+标签) → **当前位置标记（最后=最上层，盖住节点标签）**；用户要求实时位置不被关键节点文字覆盖
 
 ## 6. 坐标系与地图面板
