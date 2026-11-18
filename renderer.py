@@ -993,6 +993,9 @@ class Renderer:
         self.trajectory_width: int = 16         # 轨迹基础线宽（未走段；已走段 = +1px）
         self.node_font_size: int = 41           # 关键节点名称字号（粗体）
         self.node_radius: float = 8.0           # 关键节点圆点半径（px，随轨迹缩放）
+        # 轨迹上的实时位置标记：donkey 驴头（恒正立，最顶层）/ dot 红点光晕
+        self.position_style: str = "donkey"
+        self.position_size: float = 48.0        # 驴头高度（px，随轨迹缩放）
         self.node_color: Tuple[int, int, int] = (255, 200, 60)  # 标注点颜色（默认黄）
         # 轨迹与起终点颜色（用户可配）
         self.start_color: Tuple[int, int, int] = (100, 240, 120)      # 起点颜色（默认绿）
@@ -1258,6 +1261,8 @@ class Renderer:
         self._elev_cache = None
         # 兼容旧快照：补齐关键节点属性
         self.node_radius = getattr(self, "node_radius", 8.0)
+        self.position_style = getattr(self, "position_style", "donkey")
+        self.position_size = getattr(self, "position_size", 48.0)
         # 兼容旧快照：补齐心率卡属性
         self.show_heart_card = getattr(self, "show_heart_card", True)
         self.hr_card_style = getattr(self, "hr_card_style", "pulse")
@@ -1451,17 +1456,26 @@ class Renderer:
                 d.text((tx, ty), name, fill=(255, 255, 255, 255),
                        font=node_font)
 
-        # 2c) 当前位置标记（最后绘制 = 层级最高：盖住关键节点标签与起终点，
-        #     运动到任何位置时实时位置始终可见）
+        # 2c) 当前位置标记（最后绘制 = 层级最高：盖住轨迹、关键节点标签与起终点，
+        #     运动到任何位置时实时位置始终可见；驴头恒正立，不随运动方向旋转）
         if 0 <= idx < len(projected):
             cx, cy = projected[idx]
-            for r, a in [(22 * ss, 60), (16 * ss, 120), (10 * ss, 180)]:
-                d.ellipse([cx - r, cy - r, cx + r, cy + r],
-                          fill=(255, 80, 80, a))
-            d.ellipse([cx - 6 * ss, cy - 6 * ss, cx + 6 * ss, cy + 6 * ss],
-                      fill=(255, 255, 255, 255))
-            d.ellipse([cx - 4 * ss, cy - 4 * ss, cx + 4 * ss, cy + 4 * ss],
-                      fill=(255, 60, 60, 255))
+            donkey = None
+            if getattr(self, "position_style", "donkey") == "donkey":
+                donkey = _donkey_marker(
+                    max(8, int(round(self.position_size * ts * ss))))
+            if donkey is not None:
+                # paste 支持负坐标自动裁剪，轨迹贴到画布边缘也不会越界报错
+                img.paste(donkey, (int(round(cx)) - donkey.width // 2,
+                                   int(round(cy)) - donkey.height // 2), donkey)
+            else:
+                for r, a in [(22 * ss, 60), (16 * ss, 120), (10 * ss, 180)]:
+                    d.ellipse([cx - r, cy - r, cx + r, cy + r],
+                              fill=(255, 80, 80, a))
+                d.ellipse([cx - 6 * ss, cy - 6 * ss, cx + 6 * ss, cy + 6 * ss],
+                          fill=(255, 255, 255, 255))
+                d.ellipse([cx - 4 * ss, cy - 4 * ss, cx + 4 * ss, cy + 4 * ss],
+                          fill=(255, 60, 60, 255))
 
     def _interp_elev(self, idx_f: float) -> float:
         """平滑后的海拔按浮点索引插值（避免逐帧重建海拔列表）。"""

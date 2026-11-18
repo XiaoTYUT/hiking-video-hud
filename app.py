@@ -53,7 +53,7 @@ from node_editor import NodeEditorDialog
 # 工程文件字段：从旧 settings.json 抽出的渲染相关键
 _PROJECT_FIELDS = (
     "kml_path", "canvas", "line_width", "node_font_size", "node_radius",
-    "node_color",
+    "position_style", "position_size", "node_color",
     "unvisited_color", "visited_color", "start_color", "end_color",
     "duration", "fps", "seg_fps", "seg_traj_style", "panel_fields", "key_nodes",
     "segments",
@@ -3613,6 +3613,10 @@ class MainWindow(QMainWindow):
                                if self.renderer else 41),
             "node_radius": (self.renderer.node_radius
                             if self.renderer else 8.0),
+            "position_style": (self.renderer.position_style
+                               if self.renderer else "donkey"),
+            "position_size": (self.renderer.position_size
+                              if self.renderer else 48.0),
             "node_color": (list(self.renderer.node_color)
                            if self.renderer else [255, 200, 60]),
             "unvisited_color": (list(self.renderer.unvisited_color)
