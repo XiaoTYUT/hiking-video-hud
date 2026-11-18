@@ -109,7 +109,7 @@ COMBO_LABELS = {
 DEFAULTS = {
     "panel_bg_w": 320, "panel_bg_pad": 0, "panel_bg_alpha_pct": 45,
     "panel_bg_color": (128, 128, 128),
-    "trajectory_width": 16, "node_font_size": 41,
+    "trajectory_width": 16, "node_font_size": 41, "node_radius": 8,
     "unvisited_color": (180, 100, 255), "visited_color": (255, 70, 70),
     "start_color": (100, 240, 120), "end_color": (240, 80, 80),
     "node_color": (255, 200, 60),

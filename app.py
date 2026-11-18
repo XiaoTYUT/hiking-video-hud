@@ -52,7 +52,8 @@ from node_editor import NodeEditorDialog
 
 # 工程文件字段：从旧 settings.json 抽出的渲染相关键
 _PROJECT_FIELDS = (
-    "kml_path", "canvas", "line_width", "node_font_size", "node_color",
+    "kml_path", "canvas", "line_width", "node_font_size", "node_radius",
+    "node_color",
     "unvisited_color", "visited_color", "start_color", "end_color",
     "duration", "fps", "seg_fps", "seg_traj_style", "panel_fields", "key_nodes",
     "segments",
@@ -2738,6 +2739,8 @@ class MainWindow(QMainWindow):
                 self.map_item.refresh_preview()
         if attr in ("start_color", "end_color"):
             self._refresh_start_end_dots()
+        if attr == "node_radius":
+            self._rebuild_node_items()
         if attr in ("hr_card_bg_color", "hr_card_bg_alpha",
                     "hr_card_border_color", "hr_card_border_alpha",
                     "hr_card_radius", "hr_card_style") \
@@ -2875,19 +2878,21 @@ class MainWindow(QMainWindow):
         if self.renderer is None or self.trajectory_item is None:
             return
         node_c = QColor(*self.renderer.node_color)
+        node_r = float(self.renderer.node_radius)
         f = QFont("Microsoft YaHei")
         f.setPixelSize(self.renderer.node_font_size)   # 常规字重（与视频端 msyh 一致，WYSIWYG）
         fm = QFontMetrics(f)
         for name, lon, lat in self.renderer.key_nodes:
             x, y = self.renderer._project(lon, lat)
-            dot = QGraphicsEllipseItem(x - 8, y - 8, 16, 16, self.trajectory_item)
+            dot = QGraphicsEllipseItem(x - node_r, y - node_r,
+                                       2 * node_r, 2 * node_r, self.trajectory_item)
             dot.setBrush(QBrush(node_c))
             dot.setPen(QPen(QColor(255, 255, 255, 220), 2))
             dot.setAcceptedMouseButtons(Qt.NoButton)
             dot.setFlag(QGraphicsItem.ItemIsSelectable, False)
             # 标签：半透明黑底条(胶囊) + 白字（与视频端一致，任何背景高对比）
             adv = fm.horizontalAdvance(name)
-            bar = QRectF(x + 12 - 6, y - 22 - 4, adv + 12, fm.height() + 8)
+            bar = QRectF(x + node_r + 4 - 6, y - 22 - 4, adv + 12, fm.height() + 8)
             bp = QPainterPath()
             bp.addRoundedRect(bar, bar.height() / 2, bar.height() / 2)
             bg = QGraphicsPathItem(bp, self.trajectory_item)
@@ -2901,8 +2906,8 @@ class MainWindow(QMainWindow):
             label = QGraphicsPathItem(tp, self.trajectory_item)
             label.setPen(QPen(Qt.NoPen))
             label.setBrush(QBrush(QColor(255, 255, 255, 255)))
-            # addText 以基线为 y=0；对齐视频端左上角锚点 (x+12, y-22)
-            label.setPos(x + 12, y - 22 + fm.ascent())
+            # addText 以基线为 y=0；对齐视频端左上角锚点 (x+半径+4, y-22)
+            label.setPos(x + node_r + 4, y - 22 + fm.ascent())
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
             self._node_items.extend([dot, bg, label])
@@ -3606,6 +3611,8 @@ class MainWindow(QMainWindow):
                            if self.renderer else 16),
             "node_font_size": (self.renderer.node_font_size
                                if self.renderer else 41),
+            "node_radius": (self.renderer.node_radius
+                            if self.renderer else 8.0),
             "node_color": (list(self.renderer.node_color)
                            if self.renderer else [255, 200, 60]),
             "unvisited_color": (list(self.renderer.unvisited_color)

@@ -992,6 +992,7 @@ class Renderer:
         self.trajectory_center = (width / 2, height / 2)
         self.trajectory_width: int = 16         # 轨迹基础线宽（未走段；已走段 = +1px）
         self.node_font_size: int = 41           # 关键节点名称字号（粗体）
+        self.node_radius: float = 8.0           # 关键节点圆点半径（px，随轨迹缩放）
         self.node_color: Tuple[int, int, int] = (255, 200, 60)  # 标注点颜色（默认黄）
         # 轨迹与起终点颜色（用户可配）
         self.start_color: Tuple[int, int, int] = (100, 240, 120)      # 起点颜色（默认绿）
@@ -1255,6 +1256,8 @@ class Renderer:
             self.elev_profile_pos = (float(self.width - 384),
                                      float(self.height - 214))
         self._elev_cache = None
+        # 兼容旧快照：补齐关键节点属性
+        self.node_radius = getattr(self, "node_radius", 8.0)
         # 兼容旧快照：补齐心率卡属性
         self.show_heart_card = getattr(self, "show_heart_card", True)
         self.hr_card_style = getattr(self, "hr_card_style", "pulse")
@@ -1427,7 +1430,7 @@ class Renderer:
 
         # 2b) 关键节点（彩色圆点 + 半透明黑底条白字标签，随轨迹缩放）
         if self.key_nodes:
-            node_r = max(3, int(round(8 * ts * ss)))
+            node_r = max(1, int(round(self.node_radius * ts * ss)))
             node_font = load_font(max(9, int(round(self.node_font_size * ts * ss))))
             node_rgb = self.node_color + (255,)
             for name, nx, ny in self.get_node_projected():
@@ -1435,7 +1438,8 @@ class Renderer:
                           outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
                           fill=node_rgb)
                 # 标签：半透明黑底条(胶囊) + 白字，任何背景下高对比
-                tx, ty = nx + 12 * ts * ss, ny - 22 * ts * ss
+                tx = nx + (self.node_radius + 4) * ts * ss   # 标签让开圆点
+                ty = ny - 22 * ts * ss
                 tb = d.textbbox((0, 0), name, font=node_font)
                 pad_x, pad_y = 6 * ts * ss, 4 * ts * ss
                 x0, y0 = tx + tb[0] - pad_x, ty + tb[1] - pad_y
