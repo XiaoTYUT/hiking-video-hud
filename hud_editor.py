@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image
@@ -265,7 +267,8 @@ class BakeWorker(QThread):
                  rotate: int = 90, shift_s: float = 0.0,
                  mode: str = "bake", fps: int = 30,
                  crf: int = 18, preset: str = "veryfast",
-                 audio_kbps: int = 192, kml: Path | None = None):
+                 audio_kbps: int = 192, kml: Path | None = None,
+                 encoder: str = "auto"):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
@@ -274,6 +277,7 @@ class BakeWorker(QThread):
         self.shift_s = shift_s
         self.mode, self.fps = mode, fps
         self.crf, self.preset, self.audio_kbps = crf, preset, audio_kbps
+        self.encoder = encoder
         self.kml = kml
         self._cancel = False
 
@@ -299,11 +303,37 @@ class BakeWorker(QThread):
         total_frames = max(1, sum(per_clip))
         done_frames = 0
         cancelled = False
+        jobs = C.auto_jobs()
+        # 流水线：本段渲染交给逐帧进程池，渲染完立即丢给后台编码线程，
+        # 下一段的渲染与上一段的编码同时进行（渲染吃 CPU、显卡编码吃 GPU）。
+        encoder_pool = ThreadPoolExecutor(max_workers=1)
+        pending: list[tuple] = []   # (future, 帧目录, 输出文件, 片段)
+
+        def flush(block: bool) -> None:
+            """收取已完成的编码任务；block=True 时等全部结束。"""
+            nonlocal ok, fail, cancelled
+            while pending and (block or pending[0][0].done()):
+                fut, frames_dir, out, clip = pending.pop(0)
+                try:
+                    fut.result()
+                    ok += 1
+                    self.log.emit(f"完成 {out.name}  "
+                                  f"{out.stat().st_size / 1048576:.1f} MB")
+                except C.RenderCancelled:
+                    cancelled = True
+                    out.unlink(missing_ok=True)   # 清掉写了一半的文件
+                except Exception as exc:   # 单段失败不中断
+                    fail += 1
+                    self.log.emit(f"失败 {clip.path.name}: "
+                                  f"{str(exc).splitlines()[0]}")
+                finally:
+                    shutil.rmtree(frames_dir, ignore_errors=True)
 
         for idx, clip in enumerate(self.clips, 1):
             if self._cancel:
                 cancelled = True
                 break
+            flush(block=False)
             per_total = per_clip[idx - 1]
             base = done_frames
 
@@ -317,6 +347,7 @@ class BakeWorker(QThread):
                     text += " · 正在编码…"
                 self.progress.emit(min(pct, 99), text)
 
+            frames_dir = Path(tempfile.mkdtemp(prefix="hud_frames_"))
             try:
                 note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
@@ -325,33 +356,36 @@ class BakeWorker(QThread):
                                  else f"{clip.path.stem}_hud_{tag}.mp4")
                 self.log.emit(f"开始{'生成' if is_mov else '烧录'} "
                               f"{clip.path.name} …")
-                if is_mov:
-                    C.render_clip(clip, clock, out, self.fps, width, height, 8,
-                                  None, self.layout, self.shift_s,
-                                  progress=on_progress,
-                                  should_stop=self.should_stop)
-                else:
-                    C.bake_clip(clip, clock, out, self.fps, width, height, 8,
-                                None, self.layout, self.fit, self.crop_x,
-                                self.rotate, self.shift_s, self.crf,
-                                self.preset, self.audio_kbps,
+                C.render_frames(clip, clock, frames_dir, self.fps, width, height,
+                                jobs, None, self.layout, self.shift_s,
                                 progress=on_progress,
                                 should_stop=self.should_stop)
-                ok += 1
-                self.log.emit(f"完成 {out.name}  {out.stat().st_size / 1048576:.1f} MB")
             except C.RenderCancelled:
                 cancelled = True
+                shutil.rmtree(frames_dir, ignore_errors=True)
                 self.log.emit("已取消，停止输出")
-                try:
-                    out.unlink(missing_ok=True)   # 清掉写了一半的文件
-                except Exception:
-                    pass
                 break
-            except Exception as exc:  # 单段失败不中断
+            except Exception as exc:   # 渲染失败，跳过这一段
                 fail += 1
+                shutil.rmtree(frames_dir, ignore_errors=True)
                 self.log.emit(f"失败 {clip.path.name}: {str(exc).splitlines()[0]}")
+                done_frames += per_total
+                continue
+
+            if is_mov:
+                fut = encoder_pool.submit(C.encode_mov, frames_dir, out,
+                                          self.fps, self.should_stop)
+            else:
+                fut = encoder_pool.submit(
+                    C.encode_bake, clip, frames_dir, out, self.fps, width,
+                    height, self.fit, self.crop_x, self.rotate, self.crf,
+                    self.preset, self.audio_kbps, self.encoder,
+                    self.should_stop)
+            pending.append((fut, frames_dir, out, clip))
             done_frames += per_total
 
+        encoder_pool.shutdown(wait=False)
+        flush(block=True)
         self.progress.emit(100, "已取消" if cancelled else "全部完成")
         self.done.emit(ok, fail)
 
@@ -554,13 +588,22 @@ class HudEditor(QMainWindow):
         out_grid.addWidget(self.lbl_audio, 4, 0)
         out_grid.addWidget(self.spin_audio, 4, 1, 1, 2)
 
+        self.lbl_encoder = QLabel("编码器")
+        self.cmb_encoder = QComboBox()
+        self.cmb_encoder.addItems(["自动（显卡优先）", "CPU（兼容）"])
+        self.cmb_encoder.setToolTip(
+            "有 NVIDIA 显卡时用 NVENC 编码，速度快；不可用或出错自动回退 CPU")
+        out_grid.addWidget(self.lbl_encoder, 5, 0)
+        out_grid.addWidget(self.cmb_encoder, 5, 1, 1, 2)
+
         self.lbl_mov_hint = QLabel("透明 MOV 为 PNG 无损编码，无需画质设置")
         self.lbl_mov_hint.setWordWrap(True)
         self.lbl_mov_hint.setStyleSheet("color:#8b96a6;font-size:12px")
-        out_grid.addWidget(self.lbl_mov_hint, 5, 0, 1, 3)
+        out_grid.addWidget(self.lbl_mov_hint, 6, 0, 1, 3)
         self.lbl_mov_hint.setVisible(False)
         self.bake_only = (self.lbl_crf, self.spin_crf, self.lbl_preset,
-                          self.cmb_preset, self.lbl_audio, self.spin_audio)
+                          self.cmb_preset, self.lbl_audio, self.spin_audio,
+                          self.lbl_encoder, self.cmb_encoder)
         rv.addLayout(out_grid)
 
         rv.addStretch(1)   # 参数区靠上，按钮与日志贴底
@@ -630,6 +673,7 @@ class HudEditor(QMainWindow):
             "crf": int(self.spin_crf.value()),
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
+            "encoder": self.encoder,
             "checked": checked,
             "current": current,
             "layouts": self.layouts,
@@ -675,6 +719,8 @@ class HudEditor(QMainWindow):
             {"veryfast": 0, "medium": 1, "slow": 2}.get(
                 data.get("preset", "veryfast"), 0))
         self.spin_audio.setValue(int(data.get("audio_kbps", 192)))
+        self.cmb_encoder.setCurrentIndex(
+            1 if data.get("encoder") == "cpu" else 0)
 
         if data.get("folder"):
             saved_kml = Path(data["kml"]) if data.get("kml") else None
@@ -768,6 +814,7 @@ class HudEditor(QMainWindow):
             {"veryfast": 0, "medium": 1, "slow": 2}.get(
                 d.get("preset", "veryfast"), 0))
         self.spin_audio.setValue(int(d.get("audio_kbps", 192)))
+        self.cmb_encoder.setCurrentIndex(1 if d.get("encoder") == "cpu" else 0)
 
     def _short_defaults_data(self) -> dict:
         """当前短视频仪表盘可复用的配置：画幅设置 + 各画幅布局。"""
@@ -782,6 +829,7 @@ class HudEditor(QMainWindow):
             "crf": int(self.spin_crf.value()),
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
+            "encoder": self.encoder,
             "layouts": self.layouts,
         }
 
@@ -1199,6 +1247,11 @@ class HudEditor(QMainWindow):
     def out_preset(self) -> str:
         return ("veryfast", "medium", "slow")[self.cmb_preset.currentIndex()]
 
+    @property
+    def encoder(self) -> str:
+        """auto = 有显卡就优先 NVENC；cpu = 强制 libx264。"""
+        return "auto" if self.cmb_encoder.currentIndex() == 0 else "cpu"
+
     def _switch_ratio(self, ratio: str) -> None:
         self._capture_layout()
         self.ratio = ratio
@@ -1317,7 +1370,8 @@ class HudEditor(QMainWindow):
                                  self.shift_s(), mode,
                                  int(self.spin_fps.value()),
                                  int(self.spin_crf.value()), self.out_preset(),
-                                 int(self.spin_audio.value()), kml=self.kml)
+                                 int(self.spin_audio.value()), kml=self.kml,
+                                 encoder=self.encoder)
         self.worker.log.connect(self.log.append)
         self.worker.progress.connect(self._on_bake_progress)
         self.worker.done.connect(self._on_bake_done)
@@ -1332,6 +1386,10 @@ class HudEditor(QMainWindow):
         self.log.append(f"开始{'生成透明 MOV' if mode == 'mov' else '烧录'}"
                         f" {len(picked)} 段（{self.ratio}，"
                         f"{self.spin_fps.value()} fps）…")
+        if mode == "bake":
+            enc = ("显卡 NVENC（失败自动回退 CPU）"
+                   if self.encoder != "cpu" and C.has_nvenc() else "CPU")
+            self.log.append(f"逐帧并行 {C.auto_jobs()} 进程 · 编码器：{enc}")
 
     def _on_bake_progress(self, pct: int, text: str) -> None:
         self.prog.setValue(pct)
