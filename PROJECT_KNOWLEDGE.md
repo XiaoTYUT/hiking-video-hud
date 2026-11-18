@@ -268,6 +268,11 @@ IPC 每帧 raw 10.7MB / PNG 约 2MB，主进程单线程解包也是瓶颈。
   **先把 t 取整到秒再取模型插值与抖动**，模型值与抖动都按秒冻结，读数每秒只跳一次（不随帧连续变化）；
   显示按 **时间** 而非点序号插值，起步平稳段严格等于 `hr_start_bpm` 且不抖动。
   两种仪表盘共用这一份实现（`clip_hud._hr_display` 直接调用渲染层），多进程渲染结果一致。
+- **导出视频按「播放秒」冻结（2026-11-18）**：完整仪表盘的视频时长被压缩（1 秒播放 ≈ 数十~数百秒运动），
+  若按运动秒冻结，读数在成片里每帧都在跳。`_render_video_inner` 预计算 `hr_times[f] = cum_time(idx_list[(f//fps)*fps])`
+  （该帧所属播放秒的起始帧对应的运动时间），经 `render_frame(idx, hr_time=...)` 传进心率卡，
+  同一播放秒内所有帧输入相同 → 读数每秒只跳一次；多进程任务变为三元组 `(f, idx, hr_time)`。
+  GUI 预览不传 `hr_time`，仍按运动秒冻结。
 - 波形 / 脉冲相位来自预计算累计拍数 `cum_beats += HR·Δt/60`（`ecg_wave(u)` = P波+QRS主峰+T波；心跳声呐用 `u = cum_beats mod 1` 驱动双圈脉冲与心形缩放），**逐帧独立、无跨帧状态** → 多进程渲染每帧确定性一致（已用 pickle 副本逐像素验证）。
 - 区间：阈值 60/70/80/90% HRmax；Z1 #4C8DFF 热身 / Z2 #35C46B 有氧 / Z3 #FFC93C 耐力 / Z4 #FF8A2B 阈值 / Z5 #FF4757 无氧。绘制按 `HR_ZONE_COLORS[hr_zone_index(hr, hr_max)]` 取离散区间色（2026-11-04 按用户要求回退连续渐变），区间边界处硬切换。
 - 渲染：`_draw_heart_card` 分发 `_draw_heart_pulse` / `_draw_heart_ecg`；静态底图按 `(w,h,ss,style,卡底外观配置)` 缓存（`_hr_cache`，`__getstate__` 置 None），逐帧复制后叠加动态层再 alpha 合成；定位 `hr_card_pos` 内部 ×ss。

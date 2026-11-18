@@ -1342,7 +1342,7 @@ class Renderer:
 
     # ── 渲染单帧 ──
 
-    def render_frame(self, idx: int) -> Image.Image:
+    def render_frame(self, idx: int, hr_time: float | None = None) -> Image.Image:
         """渲染第 idx 个轨迹点对应的帧。
 
         idx 由 _build_frame_plan 预计算（浮点，用于地图中心平滑）：
@@ -1388,7 +1388,7 @@ class Renderer:
 
         # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
         if getattr(self, "show_heart_card", False):
-            self._draw_heart_card(img, idx_f)
+            self._draw_heart_card(img, idx_f, hr_time)
 
         return img
 
@@ -2199,14 +2199,16 @@ class Renderer:
         tile.putalpha(Image.fromarray(a, "L"))
         layer.alpha_composite(tile, (x0, y0))
 
-    def _draw_heart_card(self, img: Image.Image, idx_f: float) -> None:
+    def _draw_heart_card(self, img: Image.Image, idx_f: float,
+                         hr_time: float | None = None) -> None:
         """心率卡分发：pulse=心跳声呐（默认）/ ecg=心电波形。"""
         if getattr(self, "hr_card_style", "pulse") == "ecg":
-            self._draw_heart_ecg(img, idx_f)
+            self._draw_heart_ecg(img, idx_f, hr_time)
         else:
-            self._draw_heart_pulse(img, idx_f)
+            self._draw_heart_pulse(img, idx_f, hr_time)
 
-    def _draw_heart_ecg(self, img: Image.Image, idx_f: float) -> None:
+    def _draw_heart_ecg(self, img: Image.Image, idx_f: float,
+                        hr_time: float | None = None) -> None:
         """模拟心电卡：逐帧绘制 ECG 波形 + 大号 bpm + 区间名 + 区间游标。
 
         波形相位来自预计算的累计心跳拍数（cum_beats），逐帧独立、无跨帧状态，
@@ -2230,7 +2232,8 @@ class Renderer:
             hr = float(self.hr_display)
         else:
             ct = self.cum_time
-            t_abs = ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0)
+            t_abs = (float(hr_time) if hr_time is not None else
+                     ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0))
             hr = self.hr_display_at(t_abs)
 
         zone = hr_zone_index(hr, self.hr_max)
@@ -2282,7 +2285,8 @@ class Renderer:
                 layer.crop((left - px, top - py, right - px, bottom - py)),
                 (left, top))
 
-    def _draw_heart_pulse(self, img: Image.Image, idx_f: float) -> None:
+    def _draw_heart_pulse(self, img: Image.Image, idx_f: float,
+                          hr_time: float | None = None) -> None:
         """心跳声呐卡：脉冲圈 + 「实时心率」+ 大号数值。
 
         有 Qt 应用时走 QPainter 矢量绘制（等同 HTML 抗锯齿质量）；
@@ -2307,7 +2311,8 @@ class Renderer:
             hr = float(self.hr_display)
         else:
             ct = self.cum_time
-            t_abs = ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0)
+            t_abs = (float(hr_time) if hr_time is not None else
+                     ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0))
             hr = self.hr_display_at(t_abs)
 
         zc = HR_ZONE_COLORS[hr_zone_index(hr, self.hr_max)]
@@ -3071,6 +3076,13 @@ class Renderer:
                   f"超出画布 {self.width}x{self.height}，超出部分将被裁剪",
                   file=sys.stderr)
         total_frames, idx_list = self._build_frame_plan(fps, duration_s)
+        # 心率读数按「播放秒」冻结：同一播放秒内的所有帧共用该秒起始帧的运动时间。
+        # 视频倍速压缩时（1 秒播放 = 数十秒运动），读数也只每秒跳一次，不随帧连变。
+        hr_times = None
+        if getattr(self, "show_heart_card", False) and self.hr_bpm:
+            hr_times = [interp_at(self.cum_time,
+                                  idx_list[min(total_frames - 1, (f // fps) * fps)])
+                        for f in range(total_frames)]
         # 坡度仪：按本次渲染帧密度重建平滑序列（保证逐帧角度渐变，随后 pickle 到子进程）
         if self.show_slope_gauge:
             self.prepare_gauge_smoothing(total_frames)
@@ -3087,14 +3099,16 @@ class Renderer:
             # spawn 子进程有固定启动开销(~2-3s)，帧太少时并行反而更慢（实测阈值约 60 帧）
             if workers == 1 or total_frames <= 64:
                 for f in range(total_frames):
-                    frame = self.render_frame(idx_list[f])
+                    frame = self.render_frame(
+                        idx_list[f], hr_time=hr_times[f] if hr_times else None)
                     # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
                     frame.save(frames_dir / f"frame_{f:05d}.png", compress_level=1)
                     if progress_cb is not None:
                         progress_cb(f + 1, total_frames)
             else:
                 self._render_frames_parallel(
-                    idx_list, frames_dir, total_frames, workers, progress_cb)
+                    idx_list, frames_dir, total_frames, workers, progress_cb,
+                    hr_times=hr_times)
 
             cmd = [
                 _ffmpeg_exe(), "-y",
@@ -3114,7 +3128,7 @@ class Renderer:
 
     def _render_frames_parallel(self, idx_list, frames_dir: Path,
                                 total_frames: int, workers: int,
-                                progress_cb=None):
+                                progress_cb=None, hr_times=None):
         """多进程并行渲染帧。子进程通过 pickle 快照重建 Renderer（无 GIL 争抢）。
 
         帧先落盘 PNG、再统一由 ffmpeg 封装：两条流水线可互相重叠
@@ -3127,7 +3141,8 @@ class Renderer:
         try:
             pool = ctx.Pool(workers, initializer=_worker_init,
                             initargs=(self, frames_dir))
-            tasks = [(f, idx_list[f]) for f in range(total_frames)]
+            tasks = [(f, idx_list[f], hr_times[f] if hr_times else None)
+                     for f in range(total_frames)]
             done = 0
             for _ in pool.imap(_worker_render_one, tasks, chunksize=4):
                 done += 1
@@ -3156,8 +3171,8 @@ def _worker_init(renderer: Renderer, frames_dir: Path):
 
 
 def _worker_render_one(task) -> int:
-    f, idx = task
-    frame = _WORKER_RENDERER.render_frame(idx)
+    f, idx, hr_time = task
+    frame = _WORKER_RENDERER.render_frame(idx, hr_time=hr_time)
     # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
     frame.save(_WORKER_FRAMES_DIR / f"frame_{f:05d}.png", compress_level=1)
     return f
