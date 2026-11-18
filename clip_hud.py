@@ -484,23 +484,12 @@ def render_frames(clip: ClipInfo, clock: TrackClock, frames_dir: Path,
 
 
 def encode_mov(frames_dir: Path, out_path: Path, fps: int,
-               should_stop=None, fmt: str = "mov") -> Path:
-    """把透明 PNG 序列合成透明视频（只有编码，不负责渲染）。
-
-    fmt="mov"  → PNG alpha，兼容性最好，体积最大；
-    fmt="webm" → VP9 alpha，体积约为 MOV 的四分之一，少数软件可能不认透明。
-    """
-    if fmt == "webm":
-        codec = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
-                 "-crf", "32", "-b:v", "0", "-deadline", "realtime",
-                 "-cpu-used", "8", "-row-mt", "1",
-                 "-threads", str(auto_jobs())]
-    else:
-        codec = ["-c:v", "png"]
+               should_stop=None) -> Path:
+    """把透明 PNG 序列合成为 PNG alpha MOV（只有编码，不负责渲染）。"""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     code, err = _run_ffmpeg(
         [_ffmpeg(), "-y", "-framerate", str(fps),
-         "-i", str(Path(frames_dir) / "%05d.png"), *codec,
+         "-i", str(Path(frames_dir) / "%05d.png"), "-c:v", "png",
          "-r", str(fps), str(out_path)], should_stop)
     if code != 0:
         raise RuntimeError(f"ffmpeg 合成失败: {out_path.name}\n{err[-2000:]}")

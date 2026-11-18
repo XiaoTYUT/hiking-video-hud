@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -268,7 +269,7 @@ class BakeWorker(QThread):
                  mode: str = "bake", fps: int = 30,
                  crf: int = 18, preset: str = "veryfast",
                  audio_kbps: int = 192, kml: Path | None = None,
-                 encoder: str = "auto", mov_fmt: str = "mov"):
+                 encoder: str = "auto", concurrency: int = 2):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
@@ -278,7 +279,7 @@ class BakeWorker(QThread):
         self.mode, self.fps = mode, fps
         self.crf, self.preset, self.audio_kbps = crf, preset, audio_kbps
         self.encoder = encoder
-        self.mov_fmt = mov_fmt
+        self.concurrency = concurrency
         self.kml = kml
         self._cancel = False
 
@@ -289,7 +290,6 @@ class BakeWorker(QThread):
         return self._cancel
 
     def run(self):
-        ok = fail = 0
         try:
             clock = C.TrackClock(self.kml or next(self.folder.glob("*.kml")))
         except Exception as exc:
@@ -302,94 +302,73 @@ class BakeWorker(QThread):
         is_mov = self.mode == "mov"
         per_clip = [max(1, int(round(c.duration * self.fps))) for c in self.clips]
         total_frames = max(1, sum(per_clip))
-        done_frames = 0
-        cancelled = False
-        jobs = C.auto_jobs()
-        # 流水线：本段渲染交给逐帧进程池，渲染完立即丢给后台编码线程，
-        # 下一段的渲染与上一段的编码同时进行（渲染吃 CPU、显卡编码吃 GPU）。
-        encoder_pool = ThreadPoolExecutor(max_workers=1)
-        pending: list[tuple] = []   # (future, 帧目录, 输出文件, 片段)
+        # 多段并发：同时处理 workers 段，逐帧进程按并发数均分，
+        # 这样编码 MOV/MP4 也能并行，不必等上一段合成完。
+        workers = max(1, min(self.concurrency, len(self.clips)))
+        frame_jobs = max(1, C.auto_jobs() // workers)
+        state = {"ok": 0, "fail": 0, "cancelled": False,
+                 "done": [0.0] * len(self.clips)}
+        lock = threading.Lock()
 
-        def flush(block: bool) -> None:
-            """收取已完成的编码任务；block=True 时等全部结束。"""
-            nonlocal ok, fail, cancelled
-            while pending and (block or pending[0][0].done()):
-                fut, frames_dir, out, clip = pending.pop(0)
-                try:
-                    fut.result()
-                    ok += 1
-                    self.log.emit(f"完成 {out.name}  "
-                                  f"{out.stat().st_size / 1048576:.1f} MB")
-                except C.RenderCancelled:
-                    cancelled = True
-                    out.unlink(missing_ok=True)   # 清掉写了一半的文件
-                except Exception as exc:   # 单段失败不中断
-                    fail += 1
-                    self.log.emit(f"失败 {clip.path.name}: "
-                                  f"{str(exc).splitlines()[0]}")
-                finally:
-                    shutil.rmtree(frames_dir, ignore_errors=True)
-
-        for idx, clip in enumerate(self.clips, 1):
-            if self._cancel:
-                cancelled = True
-                break
-            flush(block=False)
-            per_total = per_clip[idx - 1]
-            base = done_frames
-
-            def on_progress(done, total, idx=idx, clip=clip, base=base,
-                            per_total=per_total):
-                pct = int((base + done * per_total / max(total, 1))
-                          * 100 / total_frames)
-                text = (f"第 {idx}/{len(self.clips)} 段 {clip.path.name}\n"
-                        f"{done}/{total} 帧")
-                if total and done >= total:
-                    text += " · 正在编码…"
-                self.progress.emit(min(pct, 99), text)
-
+        def export(idx: int, clip) -> None:
+            per_total = per_clip[idx]
             frames_dir = Path(tempfile.mkdtemp(prefix="hud_frames_"))
+            out = out_dir / (f"{clip.path.stem}_hud_{tag}.mov" if is_mov
+                             else f"{clip.path.stem}_hud_{tag}.mp4")
+
+            def on_progress(done, total, idx=idx, per_total=per_total):
+                with lock:
+                    state["done"][idx] = done * per_total / max(total, 1)
+                    frames = int(sum(state["done"]))
+                pct = min(99, frames * 100 // total_frames)
+                self.progress.emit(
+                    pct, f"并发导出 {workers} 段\n已完成 {frames}/{total_frames} 帧")
+
             try:
                 note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
                     self.log.emit(f"{clip.path.name}：{note}")
-                ext = ("webm" if self.mov_fmt == "webm" else "mov") if is_mov else "mp4"
-                out = out_dir / f"{clip.path.stem}_hud_{tag}.{ext}"
                 self.log.emit(f"开始{'生成' if is_mov else '烧录'} "
                               f"{clip.path.name} …")
                 C.render_frames(clip, clock, frames_dir, self.fps, width, height,
-                                jobs, None, self.layout, self.shift_s,
+                                frame_jobs, None, self.layout, self.shift_s,
                                 progress=on_progress,
                                 should_stop=self.should_stop)
+                if is_mov:
+                    C.encode_mov(frames_dir, out, self.fps, self.should_stop)
+                else:
+                    C.encode_bake(clip, frames_dir, out, self.fps, width,
+                                  height, self.fit, self.crop_x, self.rotate,
+                                  self.crf, self.preset, self.audio_kbps,
+                                  self.encoder, self.should_stop)
+                with lock:
+                    state["ok"] += 1
+                self.log.emit(f"完成 {out.name}  "
+                              f"{out.stat().st_size / 1048576:.1f} MB")
             except C.RenderCancelled:
-                cancelled = True
-                shutil.rmtree(frames_dir, ignore_errors=True)
-                self.log.emit("已取消，停止输出")
-                break
-            except Exception as exc:   # 渲染失败，跳过这一段
-                fail += 1
-                shutil.rmtree(frames_dir, ignore_errors=True)
+                with lock:
+                    state["cancelled"] = True
+                out.unlink(missing_ok=True)   # 清掉写了一半的文件
+                self.log.emit(f"已取消 {clip.path.name}")
+            except Exception as exc:   # 单段失败不中断其他段
+                with lock:
+                    state["fail"] += 1
                 self.log.emit(f"失败 {clip.path.name}: {str(exc).splitlines()[0]}")
-                done_frames += per_total
-                continue
+            finally:
+                shutil.rmtree(frames_dir, ignore_errors=True)
+                with lock:
+                    state["done"][idx] = per_total
 
-            if is_mov:
-                fut = encoder_pool.submit(C.encode_mov, frames_dir, out,
-                                          self.fps, self.should_stop,
-                                          fmt=self.mov_fmt)
-            else:
-                fut = encoder_pool.submit(
-                    C.encode_bake, clip, frames_dir, out, self.fps, width,
-                    height, self.fit, self.crop_x, self.rotate, self.crf,
-                    self.preset, self.audio_kbps, self.encoder,
-                    self.should_stop)
-            pending.append((fut, frames_dir, out, clip))
-            done_frames += per_total
-
-        encoder_pool.shutdown(wait=False)
-        flush(block=True)
-        self.progress.emit(100, "已取消" if cancelled else "全部完成")
-        self.done.emit(ok, fail)
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = [pool.submit(export, i, c)
+                       for i, c in enumerate(self.clips)]
+            for fut in futures:
+                fut.result()
+        finally:
+            pool.shutdown(wait=False)
+        self.progress.emit(100, "已取消" if state["cancelled"] else "全部完成")
+        self.done.emit(state["ok"], state["fail"])
 
 
 class HudEditor(QMainWindow):
@@ -598,21 +577,20 @@ class HudEditor(QMainWindow):
         out_grid.addWidget(self.lbl_encoder, 5, 0)
         out_grid.addWidget(self.cmb_encoder, 5, 1, 1, 2)
 
-        self.lbl_mov_format = QLabel("透明格式")
-        self.cmb_mov_format = QComboBox()
-        self.cmb_mov_format.addItems(["MOV · PNG（兼容优先）",
-                                      "WebM · VP9（体积约 1/4）"])
-        self.cmb_mov_format.setToolTip(
-            "MOV 兼容性最好但体积大；WebM 体积小很多，导入剪映后请确认背景是否透明")
-        out_grid.addWidget(self.lbl_mov_format, 5, 0)
-        out_grid.addWidget(self.cmb_mov_format, 5, 1, 1, 2)
-        self.lbl_mov_format.setVisible(False)
-        self.cmb_mov_format.setVisible(False)
+        self.lbl_workers = QLabel("同时导出")
+        self.spin_workers = QSpinBox()
+        self.spin_workers.setRange(1, 4)
+        self.spin_workers.setValue(2)
+        self.spin_workers.setSuffix(" 段")
+        self.spin_workers.setToolTip(
+            "同时处理多少段视频，各自独立渲染并编码；段数越多越吃 CPU")
+        out_grid.addWidget(self.lbl_workers, 6, 0)
+        out_grid.addWidget(self.spin_workers, 6, 1, 1, 2)
 
-        self.lbl_mov_hint = QLabel("MOV 为无损 PNG 编码；WebM 为 VP9 有损压缩，体积更小")
+        self.lbl_mov_hint = QLabel("透明 MOV 为 PNG 无损编码，无需画质设置")
         self.lbl_mov_hint.setWordWrap(True)
         self.lbl_mov_hint.setStyleSheet("color:#8b96a6;font-size:12px")
-        out_grid.addWidget(self.lbl_mov_hint, 6, 0, 1, 3)
+        out_grid.addWidget(self.lbl_mov_hint, 7, 0, 1, 3)
         self.lbl_mov_hint.setVisible(False)
         self.bake_only = (self.lbl_crf, self.spin_crf, self.lbl_preset,
                           self.cmb_preset, self.lbl_audio, self.spin_audio,
@@ -687,7 +665,7 @@ class HudEditor(QMainWindow):
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
             "encoder": self.encoder,
-            "mov_format": self.mov_format,
+            "concurrency": int(self.spin_workers.value()),
             "checked": checked,
             "current": current,
             "layouts": self.layouts,
@@ -735,8 +713,7 @@ class HudEditor(QMainWindow):
         self.spin_audio.setValue(int(data.get("audio_kbps", 192)))
         self.cmb_encoder.setCurrentIndex(
             1 if data.get("encoder") == "cpu" else 0)
-        self.cmb_mov_format.setCurrentIndex(
-            1 if data.get("mov_format") == "webm" else 0)
+        self.spin_workers.setValue(int(data.get("concurrency", 2)))
 
         if data.get("folder"):
             saved_kml = Path(data["kml"]) if data.get("kml") else None
@@ -831,8 +808,7 @@ class HudEditor(QMainWindow):
                 d.get("preset", "veryfast"), 0))
         self.spin_audio.setValue(int(d.get("audio_kbps", 192)))
         self.cmb_encoder.setCurrentIndex(1 if d.get("encoder") == "cpu" else 0)
-        self.cmb_mov_format.setCurrentIndex(
-            1 if d.get("mov_format") == "webm" else 0)
+        self.spin_workers.setValue(int(d.get("concurrency", 2)))
 
     def _short_defaults_data(self) -> dict:
         """当前短视频仪表盘可复用的配置：画幅设置 + 各画幅布局。"""
@@ -848,7 +824,7 @@ class HudEditor(QMainWindow):
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
             "encoder": self.encoder,
-            "mov_format": self.mov_format,
+            "concurrency": int(self.spin_workers.value()),
             "layouts": self.layouts,
         }
 
@@ -1257,18 +1233,11 @@ class HudEditor(QMainWindow):
         for wdg in self.bake_only:
             wdg.setVisible(not is_mov)
         self.lbl_mov_hint.setVisible(is_mov)
-        self.lbl_mov_format.setVisible(is_mov)
-        self.cmb_mov_format.setVisible(is_mov)
         self.btn_bake.setText("生成勾选片段" if is_mov else "烧录勾选片段")
 
     @property
     def out_mode(self) -> str:
         return "mov" if self.cmb_mode.currentIndex() == 1 else "bake"
-
-    @property
-    def mov_format(self) -> str:
-        """透明视频格式：mov = PNG alpha（兼容）；webm = VP9 alpha（小体积）。"""
-        return "webm" if self.cmb_mov_format.currentIndex() == 1 else "mov"
 
     def out_preset(self) -> str:
         return ("veryfast", "medium", "slow")[self.cmb_preset.currentIndex()]
@@ -1397,7 +1366,8 @@ class HudEditor(QMainWindow):
                                  int(self.spin_fps.value()),
                                  int(self.spin_crf.value()), self.out_preset(),
                                  int(self.spin_audio.value()), kml=self.kml,
-                                 encoder=self.encoder, mov_fmt=self.mov_format)
+                                 encoder=self.encoder,
+                                 concurrency=int(self.spin_workers.value()))
         self.worker.log.connect(self.log.append)
         self.worker.progress.connect(self._on_bake_progress)
         self.worker.done.connect(self._on_bake_done)
@@ -1412,15 +1382,13 @@ class HudEditor(QMainWindow):
         self.log.append(f"开始{'生成透明 MOV' if mode == 'mov' else '烧录'}"
                         f" {len(picked)} 段（{self.ratio}，"
                         f"{self.spin_fps.value()} fps）…")
+        workers = min(int(self.spin_workers.value()), max(1, len(picked)))
+        self.log.append(f"同时导出 {workers} 段 · 每段 "
+                        f"{max(1, C.auto_jobs() // workers)} 个渲染进程")
         if mode == "bake":
             enc = ("显卡 NVENC（失败自动回退 CPU）"
                    if self.encoder != "cpu" and C.has_nvenc() else "CPU")
-            self.log.append(f"逐帧并行 {C.auto_jobs()} 进程 · 编码器：{enc}")
-        else:
-            self.log.append("透明格式："
-                            + ("WebM VP9（体积小，剪映需确认支持透明）"
-                               if self.mov_format == "webm"
-                               else "MOV PNG（兼容优先）"))
+            self.log.append(f"编码器：{enc}")
 
     def _on_bake_progress(self, pct: int, text: str) -> None:
         self.prog.setValue(pct)
