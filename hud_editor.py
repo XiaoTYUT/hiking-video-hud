@@ -268,7 +268,7 @@ class BakeWorker(QThread):
                  mode: str = "bake", fps: int = 30,
                  crf: int = 18, preset: str = "veryfast",
                  audio_kbps: int = 192, kml: Path | None = None,
-                 encoder: str = "auto"):
+                 encoder: str = "auto", mov_fmt: str = "mov"):
         super().__init__()
         self.folder, self.clips = folder, clips
         self.ratio, self.layout = ratio, layout
@@ -278,6 +278,7 @@ class BakeWorker(QThread):
         self.mode, self.fps = mode, fps
         self.crf, self.preset, self.audio_kbps = crf, preset, audio_kbps
         self.encoder = encoder
+        self.mov_fmt = mov_fmt
         self.kml = kml
         self._cancel = False
 
@@ -352,8 +353,8 @@ class BakeWorker(QThread):
                 note = C.clip_range_note(clip, clock, self.shift_s)
                 if note:
                     self.log.emit(f"{clip.path.name}：{note}")
-                out = out_dir / (f"{clip.path.stem}_hud_{tag}.mov" if is_mov
-                                 else f"{clip.path.stem}_hud_{tag}.mp4")
+                ext = ("webm" if self.mov_fmt == "webm" else "mov") if is_mov else "mp4"
+                out = out_dir / f"{clip.path.stem}_hud_{tag}.{ext}"
                 self.log.emit(f"开始{'生成' if is_mov else '烧录'} "
                               f"{clip.path.name} …")
                 C.render_frames(clip, clock, frames_dir, self.fps, width, height,
@@ -374,7 +375,8 @@ class BakeWorker(QThread):
 
             if is_mov:
                 fut = encoder_pool.submit(C.encode_mov, frames_dir, out,
-                                          self.fps, self.should_stop)
+                                          self.fps, self.should_stop,
+                                          fmt=self.mov_fmt)
             else:
                 fut = encoder_pool.submit(
                     C.encode_bake, clip, frames_dir, out, self.fps, width,
@@ -554,7 +556,7 @@ class HudEditor(QMainWindow):
         out_grid.addWidget(QLabel("输出"), 0, 0)
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItems(["烧录成片 MP4（叠加原片）",
-                                "透明仪表盘 MOV（无原片）"])
+                                "透明仪表盘（无原片）"])
         self.cmb_mode.currentIndexChanged.connect(self._switch_mode)
         out_grid.addWidget(self.cmb_mode, 0, 1, 1, 2)
 
@@ -596,7 +598,18 @@ class HudEditor(QMainWindow):
         out_grid.addWidget(self.lbl_encoder, 5, 0)
         out_grid.addWidget(self.cmb_encoder, 5, 1, 1, 2)
 
-        self.lbl_mov_hint = QLabel("透明 MOV 为 PNG 无损编码，无需画质设置")
+        self.lbl_mov_format = QLabel("透明格式")
+        self.cmb_mov_format = QComboBox()
+        self.cmb_mov_format.addItems(["MOV · PNG（兼容优先）",
+                                      "WebM · VP9（体积约 1/4）"])
+        self.cmb_mov_format.setToolTip(
+            "MOV 兼容性最好但体积大；WebM 体积小很多，导入剪映后请确认背景是否透明")
+        out_grid.addWidget(self.lbl_mov_format, 5, 0)
+        out_grid.addWidget(self.cmb_mov_format, 5, 1, 1, 2)
+        self.lbl_mov_format.setVisible(False)
+        self.cmb_mov_format.setVisible(False)
+
+        self.lbl_mov_hint = QLabel("MOV 为无损 PNG 编码；WebM 为 VP9 有损压缩，体积更小")
         self.lbl_mov_hint.setWordWrap(True)
         self.lbl_mov_hint.setStyleSheet("color:#8b96a6;font-size:12px")
         out_grid.addWidget(self.lbl_mov_hint, 6, 0, 1, 3)
@@ -674,6 +687,7 @@ class HudEditor(QMainWindow):
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
             "encoder": self.encoder,
+            "mov_format": self.mov_format,
             "checked": checked,
             "current": current,
             "layouts": self.layouts,
@@ -721,6 +735,8 @@ class HudEditor(QMainWindow):
         self.spin_audio.setValue(int(data.get("audio_kbps", 192)))
         self.cmb_encoder.setCurrentIndex(
             1 if data.get("encoder") == "cpu" else 0)
+        self.cmb_mov_format.setCurrentIndex(
+            1 if data.get("mov_format") == "webm" else 0)
 
         if data.get("folder"):
             saved_kml = Path(data["kml"]) if data.get("kml") else None
@@ -815,6 +831,8 @@ class HudEditor(QMainWindow):
                 d.get("preset", "veryfast"), 0))
         self.spin_audio.setValue(int(d.get("audio_kbps", 192)))
         self.cmb_encoder.setCurrentIndex(1 if d.get("encoder") == "cpu" else 0)
+        self.cmb_mov_format.setCurrentIndex(
+            1 if d.get("mov_format") == "webm" else 0)
 
     def _short_defaults_data(self) -> dict:
         """当前短视频仪表盘可复用的配置：画幅设置 + 各画幅布局。"""
@@ -830,6 +848,7 @@ class HudEditor(QMainWindow):
             "preset": self.out_preset(),
             "audio_kbps": int(self.spin_audio.value()),
             "encoder": self.encoder,
+            "mov_format": self.mov_format,
             "layouts": self.layouts,
         }
 
@@ -1238,11 +1257,18 @@ class HudEditor(QMainWindow):
         for wdg in self.bake_only:
             wdg.setVisible(not is_mov)
         self.lbl_mov_hint.setVisible(is_mov)
+        self.lbl_mov_format.setVisible(is_mov)
+        self.cmb_mov_format.setVisible(is_mov)
         self.btn_bake.setText("生成勾选片段" if is_mov else "烧录勾选片段")
 
     @property
     def out_mode(self) -> str:
         return "mov" if self.cmb_mode.currentIndex() == 1 else "bake"
+
+    @property
+    def mov_format(self) -> str:
+        """透明视频格式：mov = PNG alpha（兼容）；webm = VP9 alpha（小体积）。"""
+        return "webm" if self.cmb_mov_format.currentIndex() == 1 else "mov"
 
     def out_preset(self) -> str:
         return ("veryfast", "medium", "slow")[self.cmb_preset.currentIndex()]
@@ -1371,7 +1397,7 @@ class HudEditor(QMainWindow):
                                  int(self.spin_fps.value()),
                                  int(self.spin_crf.value()), self.out_preset(),
                                  int(self.spin_audio.value()), kml=self.kml,
-                                 encoder=self.encoder)
+                                 encoder=self.encoder, mov_fmt=self.mov_format)
         self.worker.log.connect(self.log.append)
         self.worker.progress.connect(self._on_bake_progress)
         self.worker.done.connect(self._on_bake_done)
@@ -1390,6 +1416,11 @@ class HudEditor(QMainWindow):
             enc = ("显卡 NVENC（失败自动回退 CPU）"
                    if self.encoder != "cpu" and C.has_nvenc() else "CPU")
             self.log.append(f"逐帧并行 {C.auto_jobs()} 进程 · 编码器：{enc}")
+        else:
+            self.log.append("透明格式："
+                            + ("WebM VP9（体积小，剪映需确认支持透明）"
+                               if self.mov_format == "webm"
+                               else "MOV PNG（兼容优先）"))
 
     def _on_bake_progress(self, pct: int, text: str) -> None:
         self.prog.setValue(pct)
