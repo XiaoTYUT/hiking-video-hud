@@ -745,9 +745,8 @@ class SlopeGaugeItem(QGraphicsRectItem):
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self.rect())
 
-        # 预览无超采样：直接矢量绘制（缩放时保持清晰，见 gauge_paint）
-        paint_gauge(painter, r, r.slope_gauge_size, pct, idx, 1.0,
-                    supersample=False)
+        # 预览：按画面缩放交给 Skia 光栅化（放大时仍按实际屏幕像素渲染）
+        paint_gauge(painter, r, r.slope_gauge_size, pct, idx)
 
 
 # ─────────────────────── 海拔一览图 Item ───────────────────────

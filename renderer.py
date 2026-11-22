@@ -1634,27 +1634,24 @@ class Renderer:
         return p if 0.0 <= p <= n - 1 else float(n - 1)
 
     def _draw_slope_gauge(self, img: Image.Image, idx: int) -> None:
-        """动态坡度仪：与 GUI 预览共用 gauge_paint 的 QPainter 绘制代码（WYSIWYG），
-        在离屏 QImage 上绘制后转 PIL RGBA 图层整体 alpha 合成到帧（保证半透明
-        元素正确叠加）。样式三选一：
+        """动态坡度仪：与 GUI 预览共用 gauge_skia 的 Skia 绘制代码（WYSIWYG），
+        离屏渲染成 PIL RGBA 图层后与整帧 alpha 合成（保证半透明元素正确叠加）。
+        样式三选一：
         - "arc"  方案B 半圆弧仪表：暗色轨道 + 渐变刻度弧 + 当前进度弧 + 光点 + 数值
         - "card" 方案D HUD 深色卡片：圆角卡片 + 大号数值 + 渐变指示条 + 白色游标
         - "profile" 方案A 坡度剖面卡：海拔计同款底 + 大字 + 全程坡度剖面迷你曲线
         坡度以百分比表达（±60% 裁剪），数值颜色沿 5 档连续线性插值；
-        布局常量来自模块级 gauge_*_layout，QPainter 需要 QGuiApplication
-        （GUI 进程已有；worker/CLI 进程由 ensure_qapp 懒创建 offscreen 实例）。
+        布局常量来自模块级 gauge_*_layout（与 GUI 预览共用）。
         """
         if not self.show_slope_gauge:
             return
-        from gauge_paint import ensure_qapp, render_gauge_layer
-        ensure_qapp()
+        from gauge_paint import render_gauge_layer
         ss = int(getattr(self, "_ss", 1) or 1)
         gx = int(round(self.slope_gauge_pos[0] * ss))
         gy = int(round(self.slope_gauge_pos[1] * ss))
-        s = self.slope_gauge_size * ss
         pct = self.gauge_pct(idx)
 
-        layer = render_gauge_layer(self, s, pct, idx, ss)
+        layer = render_gauge_layer(self, self.slope_gauge_size, pct, idx, ss)
         if gx < 0 or gy < 0 or gx + layer.width > img.width \
                 or gy + layer.height > img.height:
             img.paste(layer, (gx, gy), layer)     # 越界时退化为带掩膜 paste
@@ -3179,7 +3176,7 @@ def _worker_init(renderer: Renderer, frames_dir: Path):
     global _WORKER_RENDERER, _WORKER_FRAMES_DIR
     _WORKER_RENDERER = renderer
     _WORKER_FRAMES_DIR = frames_dir
-    # 坡度仪走 QPainter 绘制：worker 进程懒创建 offscreen QGuiApplication（QFont 依赖）
+    # 心跳声呐卡走 QPainter 绘制：worker 进程懒创建 offscreen QGuiApplication（QFont 依赖）
     from gauge_paint import ensure_qapp
     ensure_qapp()
 
