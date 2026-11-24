@@ -11,31 +11,8 @@
 from __future__ import annotations
 
 import math
-import os
 
 from PIL import Image
-
-_QAPP = None     # 懒创建的 QGuiApplication（心跳声呐卡等 QPainter 绘制用）
-
-
-def ensure_qapp():
-    """保证当前进程存在 Qt 应用实例（QFont/QFontMetrics 依赖 QGuiApplication）。
-
-    GUI 进程已有 QApplication → 直接返回；多进程 worker / CLI 进程没有 →
-    懒创建一个。注意不能用 offscreen 平台：其字体数据库为空（实测 Qt5/Windows
-    families()=0），drawText 静默失败画不出文字；Windows 上改用 windows 平台
-    创建 QGuiApplication（不创建窗口即不弹窗，离屏绘制与字体光栅化正常），
-    其他平台回退 offscreen（Linux 下 offscreen 走 fontconfig 字体正常）。
-    """
-    global _QAPP
-    import sys
-    from PyQt5.QtGui import QGuiApplication
-    if QGuiApplication.instance() is not None:
-        return
-    if _QAPP is None:
-        default = "windows" if sys.platform == "win32" else "offscreen"
-        os.environ.setdefault("QT_QPA_PLATFORM", default)
-        _QAPP = QGuiApplication([])
 
 
 def _device_scale(painter) -> float:
