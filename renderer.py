@@ -1644,115 +1644,6 @@ class Renderer:
 
     # ── 海拔一览图 ──
 
-    def _elev_profile_cache_key(self, ss: int):
-        return (int(round(self.elev_profile_w * ss)),
-                int(round(self.elev_profile_h * ss)), ss,
-                len(self.points), round(float(self.elev_min), 3),
-                round(float(self.elev_max), 3),
-                round(float(self.cum_dist[-1]), 3) if self.cum_dist else 0.0,
-                round(float(getattr(self, "elev_stat_scale", 1.0)), 3),
-                round(float(getattr(self, "elev_axis_scale", 1.0)), 3))
-
-    def _elev_profile_base(self, ss: int):
-        """构建 / 复用海拔一览图的静态底图（背景 + 山形渐变 + 白色曲线 + 刻度）。
-
-        返回 (底图, xs, ys)；底图与数据/尺寸绑定，逐帧只复制后叠加动态标记，
-        避免每帧重画上百行渐变。多进程快照中该缓存被丢弃，子进程懒构建一次。
-        """
-        key = self._elev_profile_cache_key(ss)
-        cache = getattr(self, "_elev_cache", None)
-        # 缓存按 ss 分档（dict）：内部超采样会用 ss×aa 另建一份高倍底图，
-        # 两档同时保留，避免每帧在 1× / 3× 之间来回重建
-        if isinstance(cache, dict):
-            ent = cache.get(ss)
-            if ent is not None and ent[0] == key:
-                return ent[1], ent[2], ent[3]
-
-        pw = max(1, int(round(self.elev_profile_w * ss)))
-        ph = max(1, int(round(self.elev_profile_h * ss)))
-        L = elev_profile_layout(pw, ph)
-        x0, x1, y0, y1 = L["x0"], L["x1"], L["y0"], L["y1"]
-        stroke = max(1, int(round(ss)))
-
-        layer = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        ld.rounded_rectangle([0, 0, pw - 1, ph - 1],
-                             radius=max(2, int(round(L["radius"]))),
-                             fill=ELEV_BG)
-        ld.rounded_rectangle([0, 0, pw - 1, ph - 1],
-                             radius=max(2, int(round(L["radius"]))),
-                             outline=ELEV_BORDER, width=stroke)
-
-        # 水平参考线（上/中/下三档，弱化到几乎只是氛围）
-        for t in (0.0, 0.5, 1.0):
-            gy = y0 + (y1 - y0) * t
-            ld.line((x0, gy, x1, gy), fill=ELEV_GRID, width=stroke)
-
-        elevs = [p[2] for p in self.points_smoothed]
-        _lo, _hi, e_lo, e_hi = elev_profile_range(elevs)
-        xs = [x0 + f * (x1 - x0) for f in self._elev_frac]
-        ys = [y1 - (e - e_lo) / (e_hi - e_lo) * (y1 - y0) for e in elevs]
-        pts = list(zip(xs, ys))
-
-        # 山形面积：垂直渐变（高处暖橙 → 低处紫蓝），用多边形遮罩裁切
-        mask = Image.new("L", (pw, ph), 0)
-        ImageDraw.Draw(mask).polygon([(x0, y1)] + pts + [(x1, y1)], fill=255)
-        grad = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-        gd = ImageDraw.Draw(grad)
-        plot_h = max(1.0, y1 - y0)
-        top, bottom = ELEV_AREA_TOP, ELEV_AREA_BOTTOM
-        for yy in range(ph):
-            t = max(0.0, min(1.0, (yy - y0) / plot_h))
-            rgb = tuple(int(round(top[i] + (bottom[i] - top[i]) * t))
-                        for i in range(3))
-            a = int(round(168 + (28 - 168) * t))
-            gd.line((0, yy, pw, yy), fill=rgb + (a,))
-        grad.putalpha(ImageChops.multiply(grad.getchannel("A"), mask))
-        layer.alpha_composite(grad)
-
-        # 全路线海拔曲线
-        if len(pts) >= 2:
-            ld.line(pts, fill=ELEV_LINE, width=max(1, int(round(L["line_w"]))))
-
-        # 右上「最高海拔」统计（左上标题改为每帧绘制的当前海拔数值）
-        sscl = getattr(self, "elev_stat_scale", 1.0)
-        stat_font = load_font(max(8, int(round(L["stat_size"] * sscl))))
-        t_stroke = max(1, int(round(ss)))
-        stat = f"最高 {self.elev_max:.0f} m"
-        sb = ld.textbbox((0, 0), stat, font=stat_font)
-        ld.text((x1 - (sb[2] - sb[0]), L["title_y"] + 2 * L["k"]), stat,
-                fill=(255, 214, 150, 235), font=stat_font,
-                stroke_width=t_stroke, stroke_fill=(0, 0, 0, 140))
-
-        # 左侧海拔刻度：最高 / 最低（右对齐到绘图区左侧）
-        axis_font = load_font(max(8, int(round(
-            L["axis_size"] * getattr(self, "elev_axis_scale", 1.0)))))
-        ast = max(1, int(round(ss)))
-        for value, yy in ((self.elev_max, y0), (self.elev_min, y1)):
-            txt = f"{value:.0f}"
-            tb = ld.textbbox((0, 0), txt, font=axis_font)
-            tw, th = tb[2] - tb[0], tb[3] - tb[1]
-            ld.text((x0 - 6 * L["k"] - tw, yy - th / 2), txt,
-                    fill=(255, 255, 255, 190), font=axis_font,
-                    stroke_width=ast, stroke_fill=(0, 0, 0, 180))
-
-        # 底部里程：起点 0 / 终点总里程
-        bottom_y = y1 + 5 * L["k"]
-        ld.text((x0, bottom_y), "0", fill=(255, 255, 255, 160),
-                font=axis_font, stroke_width=ast, stroke_fill=(0, 0, 0, 160))
-        total_txt = f"{self.cum_dist[-1] / 1000.0:.1f} km"
-        tb = ld.textbbox((0, 0), total_txt, font=axis_font)
-        ld.text((x1 - (tb[2] - tb[0]), bottom_y), total_txt,
-                fill=(255, 255, 255, 160), font=axis_font,
-                stroke_width=ast, stroke_fill=(0, 0, 0, 160))
-
-        if not isinstance(cache, dict):
-            self._elev_cache = cache = {}
-        cache[ss] = (key, layer, xs, ys)
-        while len(cache) > 4:                 # 最多保 4 档，防止缓存无限增长
-            cache.pop(next(iter(cache)))
-        return layer, xs, ys
-
     @staticmethod
     def _blit_clipped(img: Image.Image, layer: Image.Image,
                       pos: Tuple[float, float], ss: int) -> None:
@@ -1767,124 +1658,18 @@ class Renderer:
                 layer.crop((left - px, top - py, right - px, bottom - py)),
                 (left, top))
 
-    def _elev_aa_layer(self, idx_f: float, ss: int, aa: int) -> Image.Image:
-        """在 ss×aa 倍画布上绘制海拔图，再 LANCZOS 缩回 ss 倍（抗锯齿）。
-
-        PIL 的 ImageDraw 没有抗锯齿，1× 输出时曲线/圆点/文字/边框全是硬边；
-        放大 aa 倍绘制后平滑缩小即可消除（不改变面板尺寸与布局比例）。
-        """
-        wi = max(2, int(round(self.elev_profile_w * ss * aa)))
-        hi = max(2, int(round(self.elev_profile_h * ss * aa)))
-        # 底图缓存与浅拷贝共享：高倍底图只建一次，后续帧直接复用
-        if not isinstance(getattr(self, "_elev_cache", None), dict):
-            self._elev_cache = {}
-        prev = copy.copy(self)
-        prev._ss = ss * aa
-        prev.elev_profile_pos = (0.0, 0.0)
-        prev._elev_aa = True
-        layer = Image.new("RGBA", (wi, hi), (0, 0, 0, 0))
-        prev._draw_elev_profile(layer, ImageDraw.Draw(layer), idx_f)
-        # 用面积平均（reduce）而不是 LANCZOS resize：aa 倍整数缩小下两者效果相当，
-        # reduce 快一个数量级；按 aa 整除取目标尺寸，分数尺寸也不会错位
-        return layer.reduce(aa)
-
     def _draw_elev_profile(self, img: Image.Image, d: ImageDraw.ImageDraw,
                            idx_f: float) -> None:
         """绘制海拔一览图：整条路线海拔剖面 + 已行进度 + 跟随当前位置的动态标记。"""
-        n = len(self.points)
-        if n < 2:
+        if len(self.points) < 2:
             return
+        from dashboard_skia import render_elev_rgba
+
         ss = int(getattr(self, "_ss", 1) or 1)
-
-        # 内部超采样：aa 倍画布绘制后平滑缩回（_elev_aa 防递归）。
-        # 面板很大时跳过：超采样耗时随面积增长，此时 1px 锯齿的视觉占比也很小
-        aa = 3 if ss <= 1 else (2 if ss == 2 else 1)
-        if aa > 1 and not getattr(self, "_elev_aa", False):
-            if (self.elev_profile_w * ss * aa
-                    * self.elev_profile_h * ss * aa) <= 1_800_000:
-                self._blit_clipped(img, self._elev_aa_layer(idx_f, ss, aa),
-                                   self.elev_profile_pos, ss)
-                return
-
-        base, xs, ys = self._elev_profile_base(ss)
-        pw, ph = base.size
-        L = elev_profile_layout(pw, ph)
-        x0, x1, y0, y1 = L["x0"], L["x1"], L["y0"], L["y1"]
-
-        idx = max(0.0, min(float(n - 1), float(idx_f)))
-        i = int(idx)
-        f = idx - i
-        if i < n - 1:
-            frac = self._elev_frac[i] + (self._elev_frac[i + 1]
-                                         - self._elev_frac[i]) * f
-            e_cur = (self.points_smoothed[i][2]
-                     + (self.points_smoothed[i + 1][2]
-                        - self.points_smoothed[i][2]) * f)
-        else:
-            frac = self._elev_frac[-1]
-            e_cur = self.points_smoothed[-1][2]
-        elevs = [p[2] for p in self.points_smoothed]
-        _lo, _hi, e_lo, e_hi = elev_profile_range(elevs)
-        cur_x = x0 + frac * (x1 - x0)
-        cur_y = y1 - (e_cur - e_lo) / (e_hi - e_lo) * (y1 - y0)
-
-        layer = base.copy()
-        ld = ImageDraw.Draw(layer)
-        stroke = max(1, int(round(ss)))
-
-        # 1) 已行进度面积（暖黄半透明，叠在渐变之上）
-        pts = list(zip(xs[:i + 1], ys[:i + 1]))
-        if i < n - 1:
-            pts.append((cur_x, cur_y))
-        if len(pts) >= 2:
-            prog = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
-            ImageDraw.Draw(prog).polygon(
-                [(x0, y1)] + pts + [(cur_x, y1)],
-                fill=(255, 205, 80, 58))
-            layer.alpha_composite(prog)
-
-        # 2) 已行曲线（暖黄粗线 + 当前位置竖向虚线引导）
-        if len(pts) >= 2:
-            ld.line(pts, fill=ELEV_PROGRESS,
-                    width=max(1, int(round(L["progress_w"]))))
-        step = max(3, int(round(6 * L["k"])))
-        yy = int(round(cur_y + L["marker_r"] * 1.4))
-        while yy < int(y1):
-            ld.line((cur_x, yy, cur_x, min(yy + step, y1)),
-                    fill=(255, 255, 255, 105), width=stroke)
-            yy += step * 2
-
-        # 3) 当前位置圆点（白边 + 暖黄芯）
-        ro = L["marker_r"] * 1.3
-        ri = L["marker_r"] * 0.82
-        ld.ellipse([cur_x - ro, cur_y - ro, cur_x + ro, cur_y + ro],
-                   fill=(255, 255, 255, 245))
-        ld.ellipse([cur_x - ri, cur_y - ri, cur_x + ri, cur_y + ri],
-                   fill=ELEV_PROGRESS)
-
-        # 4) 左上：当前海拔数值（替代原「海拔一览」标题，随视频实时变化）
-        etxt = f"{e_cur:.0f} m"
-        stat = f"最高 {self.elev_max:.0f} m"
-        sfont = load_font(max(8, int(round(
-            L["stat_size"] * getattr(self, "elev_stat_scale", 1.0)))))
-        sb = ld.textbbox((0, 0), stat, font=sfont)
-        # 可用宽度 = 到右上「最高」统计左侧留白，超宽时等比收缩防越界
-        max_tw = max(20.0, (x1 - (sb[2] - sb[0]) - 10 * L["k"]) - L["pad_x"])
-        efs = _fit_font_size(
-            lambda fs: ld.textbbox((0, 0), etxt,
-                                   font=load_font(fs, bold=True))[2],
-            int(round(L["title_size"] * getattr(self, "elev_title_scale", 1.0))),
-            max_tw)
-        # 高度上限：限制在标题带内，避免压到绘图区顶部刻度
-        efs = min(efs, max(8, int(round(y0 - L["title_y"] - 4 * L["k"]))))
-        efont = load_font(efs, bold=True)
-        eb = ld.textbbox((0, 0), etxt, font=efont)
-        ld.text((L["pad_x"] - eb[0], L["title_y"] - eb[1]), etxt,
-                fill=ELEV_PROGRESS, font=efont,
-                stroke_width=stroke, stroke_fill=(0, 0, 0, 200))
-
-        # 5) 叠到输出画布（裁剪到画布内，允许面板拖出边界一部分）
-        self._blit_clipped(img, layer, self.elev_profile_pos, ss)
+        layer = render_elev_rgba(self, idx_f, ss)
+        if layer is not None:
+            # 裁剪到画布内，允许面板拖出边界一部分
+            self._blit_clipped(img, layer, self.elev_profile_pos, ss)
 
     # ── 模拟心电卡 ──
 

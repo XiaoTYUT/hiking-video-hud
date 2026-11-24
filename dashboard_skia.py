@@ -385,7 +385,7 @@ def _elev_base(r, ss: int):
     if isinstance(cache, dict):
         ent = cache.get(ss)
         if ent is not None and ent[0] == key:
-            return ent[1], ent[2], ent[3]
+            return ent[1], ent[2], ent[3], ent[4]
 
     pw = max(1, int(round(r.elev_profile_w * ss)))
     ph = max(1, int(round(r.elev_profile_h * ss)))
@@ -422,6 +422,15 @@ def _elev_base(r, ss: int):
     ap = _fill(skia.ColorSetARGB(255, 255, 255, 255))   # 基色 alpha=255，见 gauge_skia
     ap.setShader(shader)
     c.drawPath(area, ap)
+    base_img = surf.makeImageSnapshot()
+
+    # 「底图 + 整条路线进度面积」预合成一份：逐帧只需按 cur_x 竖向裁切后 kSrc 拷贝，
+    # 避免每帧对几万像素做半透明多边形混合（~100ns/px 的慢路径）。
+    csurf = _surface(pw, ph)
+    cc = csurf.getCanvas()
+    _src_image(cc, base_img)
+    cc.drawPath(area, _fill(_c((255, 205, 80, 58))))
+    combined = csurf.makeImageSnapshot()
 
     line = skia.Path()
     line.moveTo(xs[0], ys[0])
@@ -456,10 +465,10 @@ def _elev_base(r, ss: int):
     img = surf.makeImageSnapshot()
     if not isinstance(cache, dict):
         r._elev_cache = cache = {}
-    cache[ss] = (key, img, xs, ys)
+    cache[ss] = (key, img, combined, xs, ys)
     while len(cache) > 4:
         cache.pop(next(iter(cache)))
-    return img, xs, ys
+    return img, combined, xs, ys
 
 
 def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
@@ -468,7 +477,7 @@ def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
     if n < 2:
         return None
     ss = max(1, int(round(scale)))
-    base, xs, ys = _elev_base(r, ss)
+    base, combined, xs, ys = _elev_base(r, ss)
     pw, ph = base.width(), base.height()
     L = elev_profile_layout(pw, ph)
     x0, x1, y0, y1 = L["x0"], L["x1"], L["y0"], L["y1"]
@@ -491,20 +500,17 @@ def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
 
     surf = _surface(pw, ph)
     c = surf.getCanvas()
-    c.drawImage(base, 0, 0)
+    _src_image(c, base)
 
-    # 已行进度面积（暖黄半透明）
+    # 已行进度面积：从预合成图按 cur_x 裁切后 kSrc 拷贝（见 _elev_base 注释）
     pts = list(zip(xs[:i + 1], ys[:i + 1]))
     if i < n - 1:
         pts.append((cur_x, cur_y))
     if len(pts) >= 2:
-        prog = skia.Path()
-        prog.moveTo(x0, y1)
-        for px, py in pts:
-            prog.lineTo(px, py)
-        prog.lineTo(cur_x, y1)
-        prog.close()
-        c.drawPath(prog, _fill(_c((255, 205, 80, 58))))
+        c.save()
+        c.clipRect(skia.Rect.MakeLTRB(x0, y0 - L["k"], cur_x, y1 + 1))
+        _src_image(c, combined)
+        c.restore()
 
         # 已行曲线
         line = skia.Path()
@@ -666,7 +672,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
 
     surf = _surface(pw, ph)
     c = surf.getCanvas()
-    c.drawImage(base, 0, 0)
+    _src_image(c, base)
 
     if getattr(r, "hr_card_style", "pulse") == "ecg":
         x0, x1, by = L["x0"], L["x1"], L["base_y"]
