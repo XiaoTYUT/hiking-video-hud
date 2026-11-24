@@ -570,7 +570,7 @@ def _hr_radius_px(r, k: float) -> float:
 
 
 def _hr_base(r, ss: int):
-    """心率卡静态底图（卡底 + 网格/标题/区间条），按 ss/样式缓存。"""
+    """心率卡静态底图（卡底 + 网格/区间条），按 ss/样式缓存。"""
     pw = max(1, int(round(r.hr_card_w * ss)))
     ph = max(1, int(round(r.hr_card_h * ss)))
     style = getattr(r, "hr_card_style", "pulse")
@@ -608,8 +608,6 @@ def _hr_base(r, ss: int):
             yy += L["grid"]
         c.drawLine(x0, L["base_y"], x1, L["base_y"],
                    _stroke(_c((255, 255, 255, 31)), stroke))
-        _text(c, "模拟心电 · ECG", 14.0 * k, 11.0 * k,
-              max(8, int(round(9.0 * k))), _c((147, 160, 180, 235)))
         # 底部五段区间色条（比例 60/10/10/10/10%）
         bx = x0
         for color, ratio in zip(HR_ZONE_COLORS, (0.60, 0.10, 0.10, 0.10, 0.10)):
@@ -663,6 +661,152 @@ def _heart_path(cx: float, cy: float, s: float) -> skia.Path:
     return path
 
 
+# 子元素缩放参数与范围：两套预览界面共用，保证滚轮和配置面板一致。
+HR_ELEMENT_SIZE = {
+    "label": ("hr_label_size", 4.0, 40.0),
+    "value": ("hr_value_size", 6.0, 100.0),
+    "heart": ("hr_heart_scale", 20.0, 300.0),
+}
+
+
+def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
+    """心率卡子元素的绘制参数与包围盒（输出像素坐标）。
+
+    视频绘制和 GUI 命中测试共用这里；偏移以 300×170 基准 px 保存，
+    随卡片缩放系数 k 放大，整卡缩放不会改变子元素的相对位置。
+    """
+    ss = max(1, int(round(scale)))
+    pw = max(1, int(round(r.hr_card_w * ss)))
+    ph = max(1, int(round(r.hr_card_h * ss)))
+    k = min(pw / 300.0, ph / 170.0)
+    style = getattr(r, "hr_card_style", "pulse")
+    label_size = float(r.hr_label_size)
+    value_size = float(r.hr_value_size)
+    unit_size = float(r.hr_unit_size)
+    parts = {}
+
+    if style == "ecg":
+        lx = (14.0 + float(r.hr_label_dx)) * k
+        ly = (11.0 + float(r.hr_label_dy)) * k
+        lpx = max(8, int(round(9.0 * k * label_size / 10.0)))
+        lw = _text_w("模拟心电 · ECG", lpx)
+        lh = _text_h(lpx)
+        parts["label"] = {
+            "text": "模拟心电 · ECG", "x": lx, "y": ly, "px": lpx,
+            "rect": (lx, ly, lx + lw, ly + lh),
+        }
+
+        vx = pw - 14.0 * k + float(r.hr_value_dx) * k
+        vy = 26.0 * k + float(r.hr_value_dy) * k
+        vpx = max(8, int(round(value_size * k)))
+        upx = max(8, int(round(unit_size * k)))
+        zpx = max(8, int(round(10.0 * k)))
+        uy = 56.0 * k + float(r.hr_value_dy) * k
+        zy = 68.0 * k + float(r.hr_value_dy) * k
+        vt = f"{hr:.0f}"
+        vw = _text_w(vt, vpx, True)
+        uw = _text_w("bpm", upx)
+        zw = _text_w(HR_ZONE_NAMES[hr_zone_index(hr, r.hr_max)], zpx, True)
+        vh, uh, zh = _text_h(vpx, True), _text_h(upx), _text_h(zpx, True)
+        parts["value"] = {
+            "text": vt, "x": vx, "y": vy, "px": vpx,
+            "unit_x": vx, "unit_y": uy, "unit_px": upx,
+            "zone_y": zy, "zone_px": zpx,
+            "rect": (min(vx - vw, vx - uw, vx - zw), vy,
+                     vx, max(vy + vh, uy + uh, zy + zh)),
+        }
+        return k, parts
+
+    rx = pw - 148.0 * k
+    lx = rx + float(r.hr_label_dx) * k
+    ly = (54.0 + float(r.hr_label_dy)) * k
+    lpx = max(8, int(round(label_size * k)))
+    lw = _text_w("实时心率", lpx)
+    lh = _text_h(lpx)
+    parts["label"] = {
+        "text": "实时心率", "x": lx, "y": ly, "px": lpx,
+        "rect": (lx, ly, lx + lw, ly + lh),
+    }
+
+    vx = rx + float(r.hr_value_dx) * k
+    vy = (54.0 + label_size * 1.2 + float(r.hr_value_dy)) * k
+    vpx = max(8, int(round(value_size * k)))
+    vt = f"{hr:.0f}"
+    vw = _text_w(vt, vpx, True)
+    vh = _text_h(vpx, True)
+    upx = max(8, int(round(unit_size * k)))
+    ux = vx + vw + 5.0 * k
+    uy = vy + value_size * 0.72 * k
+    uw, uh = _text_w("bpm", upx), _text_h(upx)
+    parts["value"] = {
+        "text": vt, "x": vx, "y": vy, "px": vpx,
+        "unit_x": ux, "unit_y": uy, "unit_px": upx,
+        "rect": (min(vx, ux), vy, max(vx + vw, ux + uw),
+                 max(vy + vh, uy + uh)),
+    }
+
+    u = beats % 1.0
+    env = max(0.0, 1.0 - abs(u - 0.08) / 0.20)
+    cx = (84.0 + float(r.hr_heart_dx)) * k
+    cy = (86.0 + float(r.hr_heart_dy)) * k
+    hs = (0.80 * k * float(r.hr_heart_scale) / 100.0
+          * (1.0 + 0.09 * env))
+    bounds = _heart_path(cx, cy, hs).getBounds()
+    parts["heart"] = {
+        "cx": cx, "cy": cy, "scale": hs,
+        "rect": (bounds.left(), bounds.top(), bounds.right(), bounds.bottom()),
+    }
+    return k, parts
+
+
+def hr_hit_regions(r, idx_f: float, hr_time=None):
+    """GUI 用：各子元素在卡片逻辑像素坐标中的命中矩形。"""
+    hr, beats = _hr_values(r, idx_f, hr_time)
+    _k, parts = hr_element_layout(r, hr, beats)
+    pad = 4.0
+    return {name: (p["rect"][0] - pad, p["rect"][1] - pad,
+                   p["rect"][2] + pad, p["rect"][3] + pad)
+            for name, p in parts.items()}
+
+
+def hr_move_element(r, part: str, dx: float, dy: float,
+                    idx_f: float, hr_time=None) -> None:
+    """按卡片逻辑像素移动子元素，并把包围盒限制在卡片内。"""
+    if part not in ("label", "value", "heart"):
+        return
+    if part == "heart" and getattr(r, "hr_card_style", "pulse") != "pulse":
+        return
+    k = max(0.01, min(float(r.hr_card_w) / 300.0,
+                      float(r.hr_card_h) / 170.0))
+    ax, ay = f"hr_{part}_dx", f"hr_{part}_dy"
+    setattr(r, ax, getattr(r, ax) + dx / k)
+    setattr(r, ay, getattr(r, ay) + dy / k)
+
+    hr, beats = _hr_values(r, idx_f, hr_time)
+    _k, parts = hr_element_layout(r, hr, beats)
+    x0, y0, x1, y1 = parts[part]["rect"]
+    w, h, margin = float(r.hr_card_w), float(r.hr_card_h), 2.0
+    if x1 - x0 > w - 2 * margin or x0 < margin:
+        setattr(r, ax, getattr(r, ax) + (margin - x0) / k)
+    elif x1 > w - margin:
+        setattr(r, ax, getattr(r, ax) - (x1 - w + margin) / k)
+    if y1 - y0 > h - 2 * margin or y0 < margin:
+        setattr(r, ay, getattr(r, ay) + (margin - y0) / k)
+    elif y1 > h - margin:
+        setattr(r, ay, getattr(r, ay) - (y1 - h + margin) / k)
+
+
+def hr_scale_element(r, part: str, factor: float) -> None:
+    """滚轮缩放单个子元素，范围与外观配置面板一致。"""
+    spec = HR_ELEMENT_SIZE.get(part)
+    if spec is None:
+        return
+    if part == "heart" and getattr(r, "hr_card_style", "pulse") != "pulse":
+        return
+    attr, lo, hi = spec
+    setattr(r, attr, max(lo, min(hi, float(getattr(r, attr)) * factor)))
+
+
 def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
     """心率卡（pulse 心跳声呐 / ecg 模拟心电）→ PIL RGBA。"""
     n = len(r.points)
@@ -674,7 +818,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
     hr, beats = _hr_values(r, idx_f, hr_time)
     zone = hr_zone_index(hr, r.hr_max)
     zc = HR_ZONE_COLORS[zone]
-    k = L["k"]
+    k, parts = hr_element_layout(r, hr, beats, ss)
     stroke = max(1.0, float(round(k)))
     black = _c((0, 0, 0, 190))
 
@@ -697,13 +841,18 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
             wave.moveTo(x, y) if j == 0 else wave.lineTo(x, y)
         c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
 
-        # 2) 右上数值区：bpm + 区间名
-        _dtext(c, f"{hr:.0f}", x1, 26.0 * k, max(8, int(round(28.0 * k))),
+        # 2) 可独立布局的标题与右上数值组（bpm + 区间名）
+        label = parts["label"]
+        value = parts["value"]
+        label_col = _c(tuple(r.hr_label_color), 235)
+        _text(c, label["text"], label["x"], label["y"], label["px"],
+              label_col)
+        _dtext(c, value["text"], value["x"], value["y"], value["px"],
                _c(zc), bold=True, align="right", outline=black, ow=stroke)
-        _text(c, "bpm", x1, 56.0 * k, max(8, int(round(9.5 * k))),
-              _c((147, 160, 180, 235)), align="right")
-        _text(c, HR_ZONE_NAMES[zone], x1, 68.0 * k,
-              max(8, int(round(10.0 * k))), _c(zc), bold=True, align="right",
+        _text(c, "bpm", value["unit_x"], value["unit_y"], value["unit_px"],
+              label_col, align="right")
+        _text(c, HR_ZONE_NAMES[zone], value["unit_x"], value["zone_y"],
+              value["zone_px"], _c(zc), bold=True, align="right",
               outline=_c((0, 0, 0, 160)), ow=stroke)
 
         # 3) 区间条游标
@@ -712,9 +861,12 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         c.drawLine(cxm, 144.0 * k, cxm, 156.0 * k,
                    _stroke(_c(zc), max(1.0, 2.0 * k)))
     else:
-        cx, cy = L["cx"], L["cy"]
+        heart = parts["heart"]
+        label = parts["label"]
+        value = parts["value"]
+        cx, cy = heart["cx"], heart["cy"]
         u = beats % 1.0
-        # 1) 两圈脉冲（相位错开半拍）
+        # 1) 两圈脉冲（相位错开半拍，跟随心形位置）
         ring_scale = float(r.hr_pulse_scale) / 100.0
         ring_w = max(1.0, float(r.hr_pulse_width) * k)
         peak = _pct_alpha(r.hr_pulse_alpha)
@@ -726,26 +878,15 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
                 c.drawCircle(cx, cy, rr, _stroke(_c(zc, alpha), ring_w))
 
         # 2) 中心心形（每拍轻微放大）
-        env = max(0.0, 1.0 - abs(u - 0.08) / 0.20)
-        heart_scale = float(r.hr_heart_scale) / 100.0
-        c.drawPath(_heart_path(cx, cy, 0.80 * k * heart_scale
-                               * (1.0 + 0.09 * env)), _fill(_c(zc)))
+        c.drawPath(_heart_path(cx, cy, heart["scale"]), _fill(_c(zc)))
 
-        # 3) 「实时心率」+ 数值 + bpm
-        label_size = float(r.hr_label_size)
-        value_size = float(r.hr_value_size)
-        unit_size = float(r.hr_unit_size)
-        label_y = 54.0 * k
-        value_y = label_y + label_size * 1.2 * k
-        unit_y = value_y + value_size * 0.72 * k
-        rx = L["x1"] - 134.0 * k
+        # 3) 可独立布局的「实时心率」+ 数值 + bpm
         label_col = _c(tuple(r.hr_label_color), 235)
-        _text(c, "实时心率", rx, label_y,
-              max(8, int(round(label_size * k))), label_col)
-        txt = f"{hr:.0f}"
-        tw, _ = _dtext(c, txt, rx, value_y, max(8, int(round(value_size * k))),
-                       _c(zc), bold=True, outline=black, ow=stroke)
-        _text(c, "bpm", rx + tw + 5.0 * k, unit_y,
-              max(8, int(round(unit_size * k))), label_col)
+        _text(c, label["text"], label["x"], label["y"], label["px"],
+              label_col)
+        _dtext(c, value["text"], value["x"], value["y"], value["px"],
+               _c(zc), bold=True, outline=black, ow=stroke)
+        _text(c, "bpm", value["unit_x"], value["unit_y"], value["unit_px"],
+              label_col)
 
     return _to_pil(surf)

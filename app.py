@@ -17,7 +17,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QPointF, QRectF, QThread, pyqtSignal, QStandardPaths, QTimer
 from PyQt5.QtGui import (QPen, QColor, QBrush, QPainterPath, QPainter, QFont,
                          QFontMetrics, QPixmap, QPolygonF, QTransform,
-                         QLinearGradient)
+                         QLinearGradient, QCursor)
 from PIL import Image, ImageDraw
 
 from PyQt5.QtWidgets import (
@@ -45,6 +45,7 @@ from renderer import (Renderer, format_duration,
                       _donkey_marker)
 from gauge_paint import paint_gauge
 from dashboard_paint import paint_panel
+from dashboard_skia import hr_hit_regions, hr_move_element, hr_scale_element
 import hud_style as HS
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -76,6 +77,8 @@ _PROJECT_FIELDS = (
     "hr_card_bg_color", "hr_card_bg_alpha",
     "hr_card_border_color", "hr_card_border_alpha", "hr_card_radius",
     "hr_pulse_scale", "hr_pulse_width", "hr_pulse_alpha", "hr_heart_scale",
+    "hr_heart_dx", "hr_heart_dy", "hr_label_dx", "hr_label_dy",
+    "hr_value_dx", "hr_value_dy",
     "hr_label_size", "hr_value_size", "hr_unit_size", "hr_label_color",
 )
 
@@ -963,7 +966,8 @@ class ProgressRingItem(QGraphicsRectItem):
 
 class HeartCardItem(QGraphicsRectItem):
     """模拟心电卡的 GUI 预览：直接调用视频渲染端 _draw_heart_card 生成位图，
-    与成片像素级一致（WYSIWYG）。可拖拽定位 + 滚轮等比缩放。
+    与成片像素级一致（WYSIWYG）。空白区拖拽/滚轮调整整卡；
+    标题、数字和心形可分别拖动、滚轮缩放。
     心率数值由速度 + 坡度模型推导，卡片内不显示速度与坡度。"""
 
     def __init__(self, renderer: Renderer):
@@ -972,6 +976,9 @@ class HeartCardItem(QGraphicsRectItem):
         super().__init__(0, 0, w, h)
         self.renderer = renderer
         self._hover = False
+        self._hover_part = None
+        self._active_part = None
+        self._last_part_pos = None
         self._cache = None                   # 静态底图缓存（本 item 私有）
         self.setPos(renderer.hr_card_pos[0], renderer.hr_card_pos[1])
         self.setBrush(QBrush(Qt.NoBrush))
@@ -1039,9 +1046,38 @@ class HeartCardItem(QGraphicsRectItem):
         if self.scene() is not None:
             self.scene().update()
 
+    def _regions(self):
+        r = self.renderer
+        if len(r.points) < 2 or not r.hr_bpm:
+            return {}
+        return hr_hit_regions(r, r.preview_index())
+
+    def _part_at(self, pos):
+        regions = self._regions()
+        for part in ("heart", "value", "label"):
+            if part in regions:
+                x0, y0, x1, y1 = regions[part]
+                if QRectF(x0, y0, x1 - x0, y1 - y0).contains(pos):
+                    return part
+        return None
+
+    def _part_changed(self):
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+        _notify_main_dirty(self)
+        _notify_main_scale(self, "heart_part", 0.0)
+
     def wheelEvent(self, event):
         r = self.renderer
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        part = self._part_at(event.pos())
+        if part is not None:
+            hr_scale_element(r, part, factor)
+            self._hover_part = part
+            self._part_changed()
+            event.accept()
+            return
         ratio = r.hr_card_h / max(1.0, r.hr_card_w)
         w = max(150.0, min(800.0, r.hr_card_w * factor))
         h = max(85.0, min(460.0, w * ratio))
@@ -1057,9 +1093,36 @@ class HeartCardItem(QGraphicsRectItem):
 
     def mousePressEvent(self, event):
         self._raise_to_top()
+        self._active_part = (self._part_at(event.pos())
+                             if event.button() == Qt.LeftButton else None)
+        if self._active_part is not None:
+            self._last_part_pos = event.pos()
+            self.setSelected(True)
+            event.accept()
+            return
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self._active_part is not None:
+            pos = event.pos()
+            last = self._last_part_pos
+            delta = pos - last
+            hr_move_element(self.renderer, self._active_part,
+                            delta.x(), delta.y(),
+                            self.renderer.preview_index())
+            self._last_part_pos = pos
+            self._part_changed()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event):
+        if self._active_part is not None:
+            self._active_part = None
+            self._last_part_pos = None
+            self.update()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
         self._sync()
 
@@ -1080,8 +1143,19 @@ class HeartCardItem(QGraphicsRectItem):
         self.update()
         super().hoverEnterEvent(event)
 
+    def hoverMoveEvent(self, event):
+        self._hover_part = self._part_at(event.pos())
+        if self._hover_part is not None:
+            self.setCursor(QCursor(Qt.OpenHandCursor))
+        else:
+            self.unsetCursor()
+        self.update()
+        super().hoverMoveEvent(event)
+
     def hoverLeaveEvent(self, event):
         self._hover = False
+        self._hover_part = None
+        self.unsetCursor()
         self.update()
         super().hoverLeaveEvent(event)
 
@@ -1091,8 +1165,7 @@ class HeartCardItem(QGraphicsRectItem):
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor(120, 200, 255, 160), 1, Qt.DashLine))
             painter.drawRect(self.rect())
-            return
-        if self._pix_item.pixmap().isNull():
+        elif self._pix_item.pixmap().isNull():
             painter.setBrush(QBrush(QColor(14, 18, 26, 220)))
             painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
             painter.drawRoundedRect(self.rect(), 12, 12)
@@ -1100,6 +1173,16 @@ class HeartCardItem(QGraphicsRectItem):
             painter.drawText(self.rect(), Qt.AlignCenter,
                              "心跳声呐" if getattr(self.renderer, "hr_card_style", "pulse") == "pulse"
                              else "模拟心电")
+
+        part = self._active_part or self._hover_part
+        if part is not None:
+            regions = self._regions()
+            if part in regions:
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(255, 210, 90, 230), 1.2,
+                                    Qt.DashLine))
+                x0, y0, x1, y1 = regions[part]
+                painter.drawRect(QRectF(x0, y0, x1 - x0, y1 - y0))
 
 
 # ─────────────────────── CanvasView ───────────────────────
@@ -3752,6 +3835,18 @@ class MainWindow(QMainWindow):
                                if self.renderer else 63.0),
             "hr_heart_scale": (self.renderer.hr_heart_scale
                                if self.renderer else 100.0),
+            "hr_heart_dx": (self.renderer.hr_heart_dx
+                            if self.renderer else 0.0),
+            "hr_heart_dy": (self.renderer.hr_heart_dy
+                            if self.renderer else 0.0),
+            "hr_label_dx": (self.renderer.hr_label_dx
+                            if self.renderer else 0.0),
+            "hr_label_dy": (self.renderer.hr_label_dy
+                            if self.renderer else 0.0),
+            "hr_value_dx": (self.renderer.hr_value_dx
+                            if self.renderer else 0.0),
+            "hr_value_dy": (self.renderer.hr_value_dy
+                            if self.renderer else 0.0),
             "hr_label_size": (self.renderer.hr_label_size
                               if self.renderer else 10.0),
             "hr_value_size": (self.renderer.hr_value_size

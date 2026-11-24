@@ -1112,8 +1112,14 @@ class Renderer:
         self.hr_pulse_width: float = 1.8             # 脉冲圈线宽（基准 px）
         self.hr_pulse_alpha: float = 63.0            # 脉冲圈峰值不透明度（%）
         self.hr_heart_scale: float = 100.0           # 中心心形大小（%）
+        self.hr_heart_dx: float = 0.0                # 心形 X/Y 偏移（300×170 基准 px）
+        self.hr_heart_dy: float = 0.0
         self.hr_label_size: float = 10.0             # 「实时心率」字号（基准 px）
+        self.hr_label_dx: float = 0.0                # 标题 X/Y 偏移（300×170 基准 px）
+        self.hr_label_dy: float = 0.0
         self.hr_value_size: float = 28.0             # 心率数值字号（基准 px）
+        self.hr_value_dx: float = 0.0                # 数值组 X/Y 偏移（300×170 基准 px）
+        self.hr_value_dy: float = 0.0
         self.hr_unit_size: float = 9.5               # 「bpm」字号（基准 px）
         self.hr_label_color: Tuple[int, int, int] = (147, 160, 180)
         self.hr_bpm: List[float] = []
@@ -1295,8 +1301,11 @@ class Renderer:
                        ("hr_pulse_width", 1.8),
                        ("hr_pulse_alpha", 63.0),
                        ("hr_heart_scale", 100.0),
+                       ("hr_heart_dx", 0.0), ("hr_heart_dy", 0.0),
                        ("hr_label_size", 10.0),
+                       ("hr_label_dx", 0.0), ("hr_label_dy", 0.0),
                        ("hr_value_size", 28.0),
+                       ("hr_value_dx", 0.0), ("hr_value_dy", 0.0),
                        ("hr_unit_size", 9.5),
                        ("hr_label_color", (147, 160, 180))):
             setattr(self, _k, getattr(self, _k, _d))

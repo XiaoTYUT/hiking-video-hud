@@ -133,6 +133,9 @@ DEFAULTS = {
     "hr_card_border_color": (255, 255, 255), "hr_card_border_alpha": 16,
     "hr_card_radius": 13, "hr_pulse_scale": 100, "hr_pulse_width": 1.8,
     "hr_pulse_alpha": 63, "hr_heart_scale": 100, "hr_label_size": 10,
+    "hr_heart_dx": 0.0, "hr_heart_dy": 0.0,
+    "hr_label_dx": 0.0, "hr_label_dy": 0.0,
+    "hr_value_dx": 0.0, "hr_value_dy": 0.0,
     "hr_value_size": 28, "hr_unit_size": 9.5,
     "hr_label_color": (147, 160, 180),
     # 尺寸 / 缩放 / 地图（不属于共享样式，只随工程保存）

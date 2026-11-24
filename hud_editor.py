@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 from appearance_dialog import AppearanceDialog
+from dashboard_skia import hr_hit_regions, hr_move_element, hr_scale_element
 from node_editor import NodeEditorDialog
 from track_map_dialog import TrackMapDialog
 import clip_hud as C
@@ -76,7 +77,8 @@ class HudCanvas(QWidget):
         self.renderer: R.Renderer | None = None
         self.ratio = "16:9"
         self.current = ""
-        self._drag: tuple[str, QPoint] | None = None
+        self.current_part = None
+        self._drag: tuple[str, QPoint, str | None] | None = None
         self.setMinimumSize(420, 420)
         self.setMouseTracking(True)
 
@@ -96,6 +98,7 @@ class HudCanvas(QWidget):
         self.hud = None
         self.renderer = None
         self.current = ""
+        self.current_part = None
         self.update()
 
     def _view_scale(self) -> float:
@@ -163,25 +166,61 @@ class HudCanvas(QWidget):
                 return key
         return ""
 
+    def _heart_regions(self):
+        r = self.renderer
+        if r is None or not r.show_heart_card:
+            return {}
+        return hr_hit_regions(r, r.preview_index())
+
+    def _heart_part_at(self, canvas: QPoint):
+        r = self.renderer
+        if r is None:
+            return None
+        local = QPoint(int(canvas.x() - r.hr_card_pos[0]),
+                       int(canvas.y() - r.hr_card_pos[1]))
+        regions = self._heart_regions()
+        for part in ("heart", "value", "label"):
+            if part in regions:
+                x0, y0, x1, y1 = regions[part]
+                if QRectF(x0, y0, x1 - x0, y1 - y0).contains(local):
+                    return part
+        return None
+
+    def _heart_part_rect(self, part: str):
+        r = self.renderer
+        regions = self._heart_regions()
+        if r is None or part not in regions:
+            return None
+        x0, y0, x1, y1 = regions[part]
+        return QRectF(r.hr_card_pos[0] + x0, r.hr_card_pos[1] + y0,
+                      x1 - x0, y1 - y0)
+
     # ── 交互 ──
     def mousePressEvent(self, ev):
         if ev.button() != Qt.LeftButton or self.renderer is None:
             return
-        key = self._hit(self._to_canvas(ev.pos()))
+        canvas = self._to_canvas(ev.pos())
+        key = self._hit(canvas)
+        part = self._heart_part_at(canvas) if key == "heart" else None
         self.current = key
+        self.current_part = part
         self.selected.emit(key)
-        self._drag = (key, ev.pos()) if key else None
+        self._drag = (key, ev.pos(), part) if key else None
         self.update()
 
     def mouseMoveEvent(self, ev):
         if not self._drag or self.renderer is None:
             return
-        key, start = self._drag
+        key, start, part = self._drag
         s = self._view_scale()
         dx = (ev.pos().x() - start.x()) / s
         dy = (ev.pos().y() - start.y()) / s
-        self._move(key, dx, dy)
-        self._drag = (key, ev.pos())
+        if part is not None:
+            hr_move_element(self.renderer, part, dx, dy,
+                            self.renderer.preview_index())
+        else:
+            self._move(key, dx, dy)
+        self._drag = (key, ev.pos(), part)
         self.changed.emit()
         self.update()
 
@@ -191,11 +230,18 @@ class HudCanvas(QWidget):
     def wheelEvent(self, ev):
         if self.renderer is None:
             return
-        key = self._hit(self._to_canvas(ev.pos()))
+        canvas = self._to_canvas(ev.pos())
+        key = self._hit(canvas)
         if not key:
             return
-        self._scale(key, 1.06 if ev.angleDelta().y() > 0 else 1 / 1.06)
+        part = self._heart_part_at(canvas) if key == "heart" else None
+        factor = 1.06 if ev.angleDelta().y() > 0 else 1 / 1.06
+        if part is not None:
+            hr_scale_element(self.renderer, part, factor)
+        else:
+            self._scale(key, factor)
         self.current = key
+        self.current_part = part
         self.selected.emit(key)
         self.changed.emit()
         self.update()
@@ -256,6 +302,15 @@ class HudCanvas(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRect(QRectF(o.x() + rect.x() * s, o.y() + rect.y() * s,
                               rect.width() * s, rect.height() * s))
+        if self.current == "heart" and self.current_part:
+            part_rect = self._heart_part_rect(self.current_part)
+            if part_rect is not None:
+                p.setPen(QPen(QColor(255, 210, 90), 1.5, Qt.DashLine))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(QRectF(o.x() + part_rect.x() * s,
+                                  o.y() + part_rect.y() * s,
+                                  part_rect.width() * s,
+                                  part_rect.height() * s))
 
 
 class BakeWorker(QThread):
@@ -1130,6 +1185,8 @@ class HudEditor(QMainWindow):
     # ───────── 参数联动 ─────────
     def _on_canvas_changed(self) -> None:
         self._schedule()
+        if getattr(self, "appearance_dlg", None) is not None:
+            self.appearance_dlg.refresh_from_renderer()
 
     def _on_canvas_selected(self, key: str) -> None:
         self.canvas.current = key
