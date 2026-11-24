@@ -226,6 +226,26 @@ def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
 
 # ═══════════════════════ 进度环 ═══════════════════════
 
+_RING_BG_CACHE = {}      # (宽, 高, pad, 颜色) → skia.Image
+
+
+def _ring_bg(w: float, h: float, pad: float):
+    """胶囊深色底（静态）：逐帧画半透明大圆角矩形在 100ns/px 的慢路径上，
+    缓存成位图后用 kSrc 直接拷贝。"""
+    key = (int(round(w)), int(round(h)), round(pad, 2), tuple(RING_CAPSULE_BG))
+    img = _RING_BG_CACHE.get(key)
+    if img is None:
+        surf = _surface(key[0], key[1])
+        surf.getCanvas().drawRoundRect(
+            skia.Rect.MakeXYWH(pad, pad, w, h), h / 2, h / 2,
+            _fill(_c(RING_CAPSULE_BG)))
+        img = surf.makeImageSnapshot()
+        if len(_RING_BG_CACHE) > 6:
+            _RING_BG_CACHE.clear()
+        _RING_BG_CACHE[key] = img
+    return img
+
+
 def _ring_progress(c, cx: float, cy: float, R: float, W: float,
                    frac: float, color: int, track_w: float):
     """轨道整圆 + 进度弧（顶部 12 点起顺时针）+ 圆头端帽。"""
@@ -288,8 +308,7 @@ def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
     stroke = max(1.0, float(round(scale)))
     black = skia.ColorSetARGB(255, 0, 0, 0)
 
-    c.drawRoundRect(skia.Rect.MakeXYWH(pad, pad, w, h), h / 2, h / 2,
-                    _fill(_c(RING_CAPSULE_BG)))
+    _src_image(c, _ring_bg(w, h, pad))
 
     cx, cy = pad + L["ring_cx"], pad + L["ring_cy"]
     R, W = L["R"], L["W"]
