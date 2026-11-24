@@ -79,6 +79,10 @@ _PROJECT_FIELDS = (
     "hr_card_border_color", "hr_card_border_alpha", "hr_card_radius",
     "hr_pulse_scale", "hr_pulse_width", "hr_pulse_alpha", "hr_heart_scale",
     "hr_heart_dx", "hr_heart_dy", "hr_label_dx", "hr_label_dy",
+    "panel_inner_dx", "panel_inner_dy", "panel_inner_scale",
+    "gauge_inner_dx", "gauge_inner_dy", "gauge_inner_scale",
+    "elev_inner_dx", "elev_inner_dy", "elev_inner_scale",
+    "ring_inner_dx", "ring_inner_dy", "ring_inner_scale",
     "hr_value_dx", "hr_value_dy",
     "hr_label_size", "hr_value_size", "hr_unit_size", "hr_label_color",
 )
@@ -391,7 +395,145 @@ def _panel_span_h(r) -> float:
     return max(text_h, text_h + 2 * pad, 1.0)
 
 
-class DataPanelItem(QGraphicsRectItem):
+class _InnerContentMixin:
+    """组件内部数据（文字/数值）的整体拖动、滚轮缩放与中线辅助线。
+
+    组件边缘留给整卡拖动/缩放，内部区域用于调整内容；子类提供 cell key、
+    参数→item 像素换算系数与刷新方式。
+    """
+
+    inner_key = ""
+    INNER_EDGE = 12.0      # 边缘保留宽度（整卡拖动）
+    INNER_SNAP_PX = 5.0    # 内容回到中线的吸附容差（屏幕像素）
+
+    def _init_inner(self) -> None:
+        self._inner_active = False
+        self._inner_start = None
+        self._inner_origin = (0.0, 0.0)
+        self._inner_guides = []
+
+    def _inner_rect(self) -> QRectF:
+        rect = self.rect()
+        p = min(self.INNER_EDGE, min(rect.width(), rect.height()) * 0.25)
+        return rect.adjusted(p, p, -p, -p)
+
+    def _inner_unit(self) -> float:
+        """1 个偏移参数对应多少 item 逻辑像素。"""
+        return 1.0
+
+    def _inner_hit(self, pos) -> bool:
+        return self._inner_rect().contains(QPointF(pos))
+
+    def _inner_get(self):
+        r = self.renderer
+        key = self.inner_key
+        return (float(getattr(r, key + "_inner_dx", 0.0)),
+                float(getattr(r, key + "_inner_dy", 0.0)),
+                float(getattr(r, key + "_inner_scale", 100.0)))
+
+    def _inner_set(self, dx: float, dy: float, scl: float) -> None:
+        r = self.renderer
+        key = self.inner_key
+        setattr(r, key + "_inner_dx", dx)
+        setattr(r, key + "_inner_dy", dy)
+        setattr(r, key + "_inner_scale", scl)
+
+    def _inner_refresh(self) -> None:
+        if self.scene() is not None:
+            self.scene().update()
+
+    def _inner_changed(self) -> None:
+        self._inner_refresh()
+        _notify_main_dirty(self)
+        _notify_main_scale(self, self.inner_key + "_inner", 0.0)
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.LeftButton and self._inner_hit(event.pos())
+                and self._inner_rect().width() > 4):
+            self._raise_to_top()
+            self._inner_active = True
+            self._inner_start = QPointF(event.pos())
+            self._inner_origin = self._inner_get()[:2]
+            self.setFlag(QGraphicsItem.ItemIsMovable, False)
+            self.setCursor(QCursor(Qt.ClosedHandCursor))
+            event.accept()
+            return
+        self._raise_to_top()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._inner_active:
+            delta = QPointF(event.pos()) - self._inner_start
+            unit = max(1e-6, self._inner_unit())
+            dx = self._inner_origin[0] + delta.x() / unit
+            dy = self._inner_origin[1] + delta.y() / unit
+            tol = self.INNER_SNAP_PX / unit
+            snap_v, snap_h = abs(dx) <= tol, abs(dy) <= tol
+            if snap_v:
+                dx = 0.0
+            if snap_h:
+                dy = 0.0
+            self._inner_guides = [d for d, on in (("v", snap_v), ("h", snap_h))
+                                  if on]
+            self._inner_set(dx, dy, self._inner_get()[2])
+            self._inner_changed()
+            self.update()
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._inner_active:
+            self._inner_active = False
+            self._inner_start = None
+            self._inner_guides = []
+            self.setFlag(QGraphicsItem.ItemIsMovable, True)
+            self.unsetCursor()
+            self._inner_refresh()
+            self.update()
+            self._inner_changed()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+        self._sync()
+
+    def wheelEvent(self, event):
+        if self._inner_hit(event.pos()):
+            factor = 1.06 if _wheel_dy(event) > 0 else 1 / 1.06
+            dx, dy, scl = self._inner_get()
+            scl = max(50.0, min(200.0, scl * factor))
+            self._inner_set(dx, dy, scl)
+            self._inner_changed()
+            self.update()
+            event.accept()
+            return
+        self._wheel_outer(event)
+
+    def _wheel_outer(self, event):
+        """整卡缩放；由子类实现原有的整卡滚轮行为。"""
+
+    def _paint_inner_hints(self, painter) -> None:
+        if self._inner_active:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(255, 210, 90, 200), 1, Qt.DashLine))
+            painter.drawRect(self._inner_rect())
+        if not self._inner_guides:
+            return
+        rect = self.rect()
+        cx, cy = rect.center().x(), rect.center().y()
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(90, 225, 255, 225), 1, Qt.DashLine))
+        for direction in self._inner_guides:
+            if direction == "v":
+                painter.drawLine(QPointF(cx, rect.top()),
+                                 QPointF(cx, rect.bottom()))
+            else:
+                painter.drawLine(QPointF(rect.left(), cy),
+                                 QPointF(rect.right(), cy))
+
+
+class DataPanelItem(_InnerContentMixin, QGraphicsRectItem):
+    inner_key = "panel"
     BASE_W = PANEL_BASE_W
     # 布局基准（与 renderer._draw_panel 同构）：顶 18 + 行距 32 + 行高 26 + 底 30
     TOP_PAD, ROW_H = PANEL_TOP_PAD, PANEL_ROW_H
@@ -401,6 +543,7 @@ class DataPanelItem(QGraphicsRectItem):
         super().__init__(0, 0, self.BASE_W, self._base_h(renderer))
         self.renderer = renderer
         self._s = renderer.panel_scale
+        self._init_inner()
         self.setPos(renderer.panel_pos[0], renderer.panel_pos[1])
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
@@ -416,21 +559,16 @@ class DataPanelItem(QGraphicsRectItem):
             return 30.0   # 全不勾选时保留小矩形作拖拽命中区
         return cls.TOP_PAD + (n - 1) * cls.ROW_H + cls.LAST_H + cls.BOTTOM_PAD
 
-    def wheelEvent(self, event):
+    def _inner_unit(self) -> float:
+        return max(1e-6, self._s)
+
+    def _wheel_outer(self, event):
         factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         # 不用 Qt setScale：缩放由 _s 驱动 rect+paint 统一变化，
         # 避免“Qt 变换 × paint 内 s”双重放大导致文字溢出、标签被数值遮挡
         # 下限 0.5：字号有 8px 最小可读下限，再小会导致标签与数值重叠
         self._s = max(0.5, min(6.0, self._s * factor))
         self._apply_scale()
-        self._sync()
-
-    def mousePressEvent(self, event):
-        self._raise_to_top()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
         self._sync()
 
     def _raise_to_top(self):
@@ -478,6 +616,7 @@ class DataPanelItem(QGraphicsRectItem):
         # 预览显示终值：运动耗时/总耗时按元数据口径（与视频末帧一致）
         elapsed = r.when_span_s if r.when_span_s > 0 else 1.0
         paint_panel(painter, r, ascent, dist_km, elapsed, elev, slope, pace)
+        self._paint_inner_hints(painter)
 
 
 # ─────────────────────── 可拖拽地图导航面板 Item ───────────────────────
@@ -628,7 +767,8 @@ class MapPanelItem(QGraphicsRectItem):
 
 # ─────────────────────── 动态坡度仪 Item ───────────────────────
 
-class SlopeGaugeItem(QGraphicsRectItem):
+class SlopeGaugeItem(_InnerContentMixin, QGraphicsRectItem):
+    inner_key = "gauge"
     """动态坡度仪的 GUI 预览：样式二选一（renderer.gauge_style）。
     - "profile" 方案A 坡度剖面卡：海拔计同款底 + 大字 + 全程坡度剖面曲线
     - "arc"  方案B 半圆弧仪表：暗色轨道 + 渐变刻度弧 + 当前进度弧 + 光点 + 数值
@@ -642,6 +782,7 @@ class SlopeGaugeItem(QGraphicsRectItem):
         super().__init__(0, 0, fw, fh)
         self.renderer = renderer
         self._hover = False
+        self._init_inner()
         self.setPos(renderer.slope_gauge_pos[0], renderer.slope_gauge_pos[1])
         # rect 只作拖拽命中区，paint 完全自绘（不画默认矩形）
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
@@ -649,7 +790,10 @@ class SlopeGaugeItem(QGraphicsRectItem):
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
         self.setAcceptHoverEvents(True)
 
-    def wheelEvent(self, event):
+    def _inner_unit(self) -> float:
+        return max(1e-6, float(self.renderer.slope_gauge_size) / 100.0)
+
+    def _wheel_outer(self, event):
         factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         size = max(60.0, min(600.0, self.renderer.slope_gauge_size * factor))
         self.renderer.slope_gauge_size = size
@@ -659,14 +803,6 @@ class SlopeGaugeItem(QGraphicsRectItem):
         self.scene().update()
         _notify_main_dirty(self)
         _notify_main_scale(self, "gauge", size)
-
-    def mousePressEvent(self, event):
-        self._raise_to_top()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
-        self._sync()
 
     def _raise_to_top(self):
         if self.scene() is not None:
@@ -706,11 +842,13 @@ class SlopeGaugeItem(QGraphicsRectItem):
 
         # 预览：按画面缩放交给 Skia 光栅化（放大时仍按实际屏幕像素渲染）
         paint_gauge(painter, r, r.slope_gauge_size, pct, idx)
+        self._paint_inner_hints(painter)
 
 
 # ─────────────────────── 海拔一览图 Item ───────────────────────
 
-class ElevProfileItem(QGraphicsRectItem):
+class ElevProfileItem(_InnerContentMixin, QGraphicsRectItem):
+    inner_key = "elev"
     """海拔一览图的 GUI 预览：直接调用视频渲染端 _draw_elev_profile 生成位图，
     与成片像素级一致（WYSIWYG）。可拖拽定位 + 滚轮等比缩放。"""
 
@@ -720,6 +858,7 @@ class ElevProfileItem(QGraphicsRectItem):
         super().__init__(0, 0, w, h)
         self.renderer = renderer
         self._hover = False
+        self._init_inner()
         self._base_cache = None              # 静态底图缓存（本 item 私有，不写回共享 renderer）
         self.setPos(renderer.elev_profile_pos[0], renderer.elev_profile_pos[1])
         self.setBrush(QBrush(Qt.NoBrush))
@@ -784,7 +923,12 @@ class ElevProfileItem(QGraphicsRectItem):
         if self.scene() is not None:
             self.scene().update()
 
-    def wheelEvent(self, event):
+    def _inner_refresh(self):
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+
+    def _wheel_outer(self, event):
         r = self.renderer
         factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         ratio = r.elev_profile_h / max(1.0, r.elev_profile_w)
@@ -799,14 +943,6 @@ class ElevProfileItem(QGraphicsRectItem):
             self.scene().update()
         _notify_main_dirty(self)
         _notify_main_scale(self, "elev", w)
-
-    def mousePressEvent(self, event):
-        self._raise_to_top()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
-        self._sync()
 
     def _raise_to_top(self):
         if self.scene() is not None:
@@ -836,6 +972,7 @@ class ElevProfileItem(QGraphicsRectItem):
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor(120, 200, 255, 160), 1, Qt.DashLine))
             painter.drawRect(self.rect())
+            self._paint_inner_hints(painter)
             return
         if self._pix_item.pixmap().isNull():
             painter.setBrush(QBrush(QColor(14, 18, 26, 150)))
@@ -843,11 +980,13 @@ class ElevProfileItem(QGraphicsRectItem):
             painter.drawRoundedRect(self.rect(), 12, 12)
             painter.setPen(QColor(200, 200, 220, 180))
             painter.drawText(self.rect(), Qt.AlignCenter, "海拔一览")
+        self._paint_inner_hints(painter)
 
 
 # ─────────────────────── 进度环 Item ───────────────────────
 
-class ProgressRingItem(QGraphicsRectItem):
+class ProgressRingItem(_InnerContentMixin, QGraphicsRectItem):
+    inner_key = "ring"
     """进度环的 GUI 预览：直接调用视频渲染端 _draw_progress_ring 生成位图，
     与成片像素级一致（WYSIWYG）。可拖拽定位 + 滚轮调大小；
     样式（经典满环 / 紧凑胶囊）切换时按 ring_footprint 重建命中区。"""
@@ -858,6 +997,7 @@ class ProgressRingItem(QGraphicsRectItem):
         super().__init__(0, 0, fw, fh)
         self.renderer = renderer
         self._hover = False
+        self._init_inner()
         self.setPos(renderer.progress_ring_pos[0], renderer.progress_ring_pos[1])
         self.setBrush(QBrush(Qt.NoBrush))
         self.setPen(QPen(Qt.NoPen))
@@ -921,7 +1061,15 @@ class ProgressRingItem(QGraphicsRectItem):
         self.setPos(*self.renderer.progress_ring_pos)
         self._relayout()
 
-    def wheelEvent(self, event):
+    def _inner_unit(self) -> float:
+        return max(1e-6, float(self.renderer.progress_ring_size) / 100.0)
+
+    def _inner_refresh(self):
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+
+    def _wheel_outer(self, event):
         factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         r = self.renderer
         size = max(60.0, min(600.0, float(r.progress_ring_size) * factor))
@@ -929,14 +1077,6 @@ class ProgressRingItem(QGraphicsRectItem):
         self._relayout()
         _notify_main_dirty(self)
         _notify_main_scale(self, "ring", size)
-
-    def mousePressEvent(self, event):
-        self._raise_to_top()
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        super().mouseReleaseEvent(event)
-        self._sync()
 
     def _raise_to_top(self):
         if self.scene() is not None:
@@ -966,6 +1106,7 @@ class ProgressRingItem(QGraphicsRectItem):
             painter.setBrush(Qt.NoBrush)
             painter.setPen(QPen(QColor(120, 200, 255, 160), 1, Qt.DashLine))
             painter.drawRect(self.rect())
+            self._paint_inner_hints(painter)
             return
         if self._pix_item.pixmap().isNull():
             painter.setBrush(QBrush(QColor(0, 0, 0, 115)))
@@ -973,6 +1114,7 @@ class ProgressRingItem(QGraphicsRectItem):
             painter.drawRoundedRect(self.rect(), 12, 12)
             painter.setPen(QColor(200, 200, 220, 180))
             painter.drawText(self.rect(), Qt.AlignCenter, "进度环")
+        self._paint_inner_hints(painter)
 
 
 # ─────────────────────── 模拟心电卡 Item ───────────────────────
@@ -3885,6 +4027,30 @@ class MainWindow(QMainWindow):
                              if self.renderer else 9.5),
             "hr_label_color": (list(self.renderer.hr_label_color)
                                if self.renderer else [147, 160, 180]),
+            "panel_inner_dx": (self.renderer.panel_inner_dx
+                               if self.renderer else 0.0),
+            "panel_inner_dy": (self.renderer.panel_inner_dy
+                               if self.renderer else 0.0),
+            "panel_inner_scale": (self.renderer.panel_inner_scale
+                                  if self.renderer else 100.0),
+            "gauge_inner_dx": (self.renderer.gauge_inner_dx
+                               if self.renderer else 0.0),
+            "gauge_inner_dy": (self.renderer.gauge_inner_dy
+                               if self.renderer else 0.0),
+            "gauge_inner_scale": (self.renderer.gauge_inner_scale
+                                  if self.renderer else 100.0),
+            "elev_inner_dx": (self.renderer.elev_inner_dx
+                              if self.renderer else 0.0),
+            "elev_inner_dy": (self.renderer.elev_inner_dy
+                              if self.renderer else 0.0),
+            "elev_inner_scale": (self.renderer.elev_inner_scale
+                                 if self.renderer else 100.0),
+            "ring_inner_dx": (self.renderer.ring_inner_dx
+                              if self.renderer else 0.0),
+            "ring_inner_dy": (self.renderer.ring_inner_dy
+                              if self.renderer else 0.0),
+            "ring_inner_scale": (self.renderer.ring_inner_scale
+                                 if self.renderer else 100.0),
         }
         if self.trajectory_item is not None:
             p = self.trajectory_item.pos()

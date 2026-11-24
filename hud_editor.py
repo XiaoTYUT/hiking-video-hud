@@ -80,6 +80,11 @@ class HudCanvas(QWidget):
         self.current = ""
         self.current_part = None
         self._guides = []
+        self._guide_box = None
+        self._inner_active = False
+        self._inner_key = ""
+        self._inner_start = None
+        self._inner_origin = (0.0, 0.0)
         self._drag: tuple[str, QPoint, str | None] | None = None
         self.setMinimumSize(420, 420)
         self.setMouseTracking(True)
@@ -102,6 +107,8 @@ class HudCanvas(QWidget):
         self.current = ""
         self.current_part = None
         self._guides = []
+        self._guide_box = None
+        self._inner_active = False
         self.update()
 
     def _view_scale(self) -> float:
@@ -198,6 +205,39 @@ class HudCanvas(QWidget):
         return QRectF(r.hr_card_pos[0] + x0, r.hr_card_pos[1] + y0,
                       x1 - x0, y1 - y0)
 
+    # ── 组件内部内容（整体偏移/缩放） ──
+    def _inner_rect(self, key: str):
+        rect = self.comp_rect(key)
+        if rect is None:
+            return None
+        p = min(12.0, min(rect.width(), rect.height()) * 0.25)
+        return rect.adjusted(p, p, -p, -p)
+
+    def _inner_hit(self, key: str, canvas: QPoint) -> bool:
+        rect = self._inner_rect(key)
+        return bool(rect and rect.width() > 4
+                    and rect.contains(QPointF(canvas)))
+
+    def _inner_unit(self, key: str) -> float:
+        r = self.renderer
+        if key == "panel":
+            return max(1e-6, float(r.panel_scale))
+        if key == "gauge":
+            return max(1e-6, float(r.slope_gauge_size) / 100.0)
+        if key == "ring":
+            return max(1e-6, float(r.progress_ring_size) / 100.0)
+        return 1.0
+
+    def _inner_values(self, key: str):
+        return (float(getattr(self.renderer, key + "_inner_dx", 0.0)),
+                float(getattr(self.renderer, key + "_inner_dy", 0.0)),
+                float(getattr(self.renderer, key + "_inner_scale", 100.0)))
+
+    def _inner_set(self, key: str, dx: float, dy: float, scl: float) -> None:
+        setattr(self.renderer, key + "_inner_dx", dx)
+        setattr(self.renderer, key + "_inner_dy", dy)
+        setattr(self.renderer, key + "_inner_scale", scl)
+
     # ── 交互 ──
     def mousePressEvent(self, ev):
         if ev.button() != Qt.LeftButton or self.renderer is None:
@@ -208,10 +248,42 @@ class HudCanvas(QWidget):
         self.current = key
         self.current_part = part
         self.selected.emit(key)
+        self._inner_active = False
+        self._guides = []
+        self._guide_box = None
+        if key and part is None and key != "track" and self._inner_hit(key, canvas):
+            self._inner_active = True
+            self._inner_key = key
+            self._inner_start = ev.pos()
+            self._inner_origin = self._inner_values(key)[:2]
+            self._drag = None
+            self.update()
+            return
         self._drag = (key, ev.pos(), part) if key else None
         self.update()
 
     def mouseMoveEvent(self, ev):
+        if self._inner_active and self.renderer is not None:
+            s = self._view_scale()
+            unit = self._inner_unit(self._inner_key)
+            delta = ev.pos() - self._inner_start
+            dx = self._inner_origin[0] + delta.x() / s / unit
+            dy = self._inner_origin[1] + delta.y() / s / unit
+            tol = 5.0 / unit
+            snap_v, snap_h = abs(dx) <= tol, abs(dy) <= tol
+            if snap_v:
+                dx = 0.0
+            if snap_h:
+                dy = 0.0
+            self._guides = [d for d, on in (("v", snap_v), ("h", snap_h)) if on]
+            rect = self.comp_rect(self._inner_key)
+            self._guide_box = ((rect.x(), rect.y(), rect.width(),
+                                rect.height()) if rect else None)
+            self._inner_set(self._inner_key, dx, dy,
+                            self._inner_values(self._inner_key)[2])
+            self.changed.emit()
+            self.update()
+            return
         if not self._drag or self.renderer is None:
             return
         key, start, part = self._drag
@@ -223,6 +295,7 @@ class HudCanvas(QWidget):
                             self.renderer.preview_index())
             _gdx, _gdy, self._guides = hr_snap_guides(
                 self.renderer, part, self.renderer.preview_index())
+            self._guide_box = None
         else:
             self._move(key, dx, dy)
         self._drag = (key, ev.pos(), part)
@@ -231,7 +304,9 @@ class HudCanvas(QWidget):
 
     def mouseReleaseEvent(self, ev):
         self._drag = None
+        self._inner_active = False
         self._guides = []
+        self._guide_box = None
         self.update()
 
     def wheelEvent(self, ev):
@@ -245,6 +320,10 @@ class HudCanvas(QWidget):
         factor = 1.06 if ev.angleDelta().y() > 0 else 1 / 1.06
         if part is not None:
             hr_scale_element(self.renderer, part, factor)
+        elif key != "track" and self._inner_hit(key, canvas):
+            dx, dy, scl = self._inner_values(key)
+            scl = max(50.0, min(200.0, scl * factor))
+            self._inner_set(key, dx, dy, scl)
         else:
             self._scale(key, factor)
         self.current = key
@@ -318,20 +397,41 @@ class HudCanvas(QWidget):
                                   o.y() + part_rect.y() * s,
                                   part_rect.width() * s,
                                   part_rect.height() * s))
+        if self._inner_active and self._guide_box is not None:
+            gx, gy, gw, gh = self._guide_box
+            p.setPen(QPen(QColor(255, 210, 90, 200), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(o.x() + gx * s, o.y() + gy * s,
+                              gw * s, gh * s))
         if self._guides and self.renderer is not None:
-            r = self.renderer
-            cx0 = o.x() + r.hr_card_pos[0] * s
-            cy0 = o.y() + r.hr_card_pos[1] * s
-            cw, ch = r.hr_card_w * s, r.hr_card_h * s
-            for direction, pos, is_center in self._guides:
-                p.setPen(QPen(QColor(90, 225, 255, 225) if is_center
-                              else QColor(255, 170, 70, 210), 1, Qt.DashLine))
-                if direction == "v":
-                    x = cx0 + pos * s
-                    p.drawLine(QPointF(x, cy0), QPointF(x, cy0 + ch))
-                else:
-                    y = cy0 + pos * s
-                    p.drawLine(QPointF(cx0, y), QPointF(cx0 + cw, y))
+            if self._guide_box is not None:
+                cx0, cy0, cw, ch = (o.x() + self._guide_box[0] * s,
+                                    o.y() + self._guide_box[1] * s,
+                                    self._guide_box[2] * s,
+                                    self._guide_box[3] * s)
+                for direction in self._guides:
+                    p.setPen(QPen(QColor(90, 225, 255, 225), 1, Qt.DashLine))
+                    if direction == "v":
+                        x = cx0 + cw / 2.0
+                        p.drawLine(QPointF(x, cy0), QPointF(x, cy0 + ch))
+                    else:
+                        y = cy0 + ch / 2.0
+                        p.drawLine(QPointF(cx0, y), QPointF(cx0 + cw, y))
+            else:
+                r = self.renderer
+                cx0 = o.x() + r.hr_card_pos[0] * s
+                cy0 = o.y() + r.hr_card_pos[1] * s
+                cw, ch = r.hr_card_w * s, r.hr_card_h * s
+                for direction, pos, is_center in self._guides:
+                    p.setPen(QPen(QColor(90, 225, 255, 225) if is_center
+                                  else QColor(255, 170, 70, 210), 1,
+                                  Qt.DashLine))
+                    if direction == "v":
+                        x = cx0 + pos * s
+                        p.drawLine(QPointF(x, cy0), QPointF(x, cy0 + ch))
+                    else:
+                        y = cy0 + pos * s
+                        p.drawLine(QPointF(cx0, y), QPointF(cx0 + cw, y))
 
 
 class BakeWorker(QThread):

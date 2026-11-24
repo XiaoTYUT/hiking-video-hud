@@ -187,6 +187,21 @@ def render_gauge_rgba(r, size: float, pct: float, idx: float,
     return Image.frombytes("RGBa", (w, h), raw).convert("RGBA")
 
 
+def _gauge_inner(canvas, r, s: float, ax: float, ay: float) -> bool:
+    """坡度仪内部内容偏移/缩放（数值 + 标签），围绕组件中心。"""
+    cs = max(0.2, min(4.0,
+                      float(getattr(r, "gauge_inner_scale", 100.0)) / 100.0))
+    tx = float(getattr(r, "gauge_inner_dx", 0.0)) * s / 100.0
+    ty = float(getattr(r, "gauge_inner_dy", 0.0)) * s / 100.0
+    if not (tx or ty or abs(cs - 1.0) > 1e-6):
+        return False
+    canvas.save()
+    canvas.translate(ax + tx, ay + ty)
+    canvas.scale(cs, cs)
+    canvas.translate(-ax, -ay)
+    return True
+
+
 # ─────────────────────── 方案B 半圆弧仪表 ───────────────────────
 
 def _paint_arc(canvas: skia.Canvas, r, s: float, pct: float, scale: float):
@@ -243,6 +258,8 @@ def _paint_arc(canvas: skia.Canvas, r, s: float, pct: float, scale: float):
     canvas.drawCircle(tipx, tipy, L["dot_r"], _fill(_argb(r, (255, 255, 255))))
 
     # 5) 数值 + 「坡度」标签（居中，均在弧内空白区）
+    fw, fh = gauge_footprint(r.gauge_style, s)
+    moved = _gauge_inner(canvas, r, s, fw / 2.0, fh / 2.0)
     vfs = _fit_px(value, int(round(r.gauge_value_size * scale)), 0.56 * s)
     _draw_text(canvas, value, cx, L["value_cy"] + r.gauge_value_dy * scale,
                vfs, _argb(r, vc), "center", skia.ColorSetARGB(255, 0, 0, 0), o)
@@ -250,6 +267,8 @@ def _paint_arc(canvas: skia.Canvas, r, s: float, pct: float, scale: float):
     _draw_text(canvas, "坡度", cx, L["label_cy"] + r.gauge_label_dy * scale,
                lfs, _argb(r, (230, 236, 244), 210), "center",
                skia.ColorSetARGB(255, 0, 0, 0), o)
+    if moved:
+        canvas.restore()
 
 
 # ─────────────────────── 方案D HUD 深色卡片 ───────────────────────
@@ -293,6 +312,8 @@ def _paint_card(canvas: skia.Canvas, r, s: float, pct: float, scale: float):
     canvas.drawCircle(mx, my, L["dot_r"], _fill(_argb(r, (255, 255, 255))))
 
     # 4) 文本：左侧灰色「坡度」标签 + 右对齐大号彩色数值
+    fw, fh = gauge_footprint(r.gauge_style, s)
+    moved = _gauge_inner(canvas, r, s, fw / 2.0, fh / 2.0)
     lfs = max(8, int(round(r.gauge_label_size * GAUGE_LABEL_RATIO * scale)))
     lw = _text_metrics("坡度", _font(lfs))[0]
     _draw_text(canvas, "坡度", pad, L["label_cy"] + r.gauge_label_dy * scale,
@@ -302,6 +323,8 @@ def _paint_card(canvas: skia.Canvas, r, s: float, pct: float, scale: float):
     vfs = _fit_px(value, int(round(r.gauge_value_size * scale)), max_w)
     _draw_text(canvas, value, w - pad, L["value_cy"] + r.gauge_value_dy * scale,
                vfs, _argb(r, vc), "right", skia.ColorSetARGB(255, 0, 0, 0), o)
+    if moved:
+        canvas.restore()
 
 
 # ─────────────────────── 方案A 坡度剖面卡 ───────────────────────
@@ -324,6 +347,8 @@ def _paint_profile(canvas: skia.Canvas, r, s: float, pct: float, idx: float,
                                  max(1.0, scale), skia.Paint.kRound_Cap))
 
     # 2) 右上「坡度」标签
+    fw, fh = gauge_footprint(r.gauge_style, s)
+    moved = _gauge_inner(canvas, r, s, fw / 2.0, fh / 2.0)
     lfs = max(8, int(round(r.gauge_label_size * GAUGE_LABEL_RATIO * scale)))
     lw = _text_metrics("坡度", _font(lfs))[0]
     _draw_text(canvas, "坡度", w - L["pad_x"],
@@ -338,6 +363,8 @@ def _paint_profile(canvas: skia.Canvas, r, s: float, pct: float, idx: float,
     _draw_text(canvas, value, L["pad_x"], L["value_y"] + r.gauge_value_dy * scale,
                vfs, _argb(r, ELEV_PROGRESS[:3]), "left",
                skia.ColorSetARGB(200, 0, 0, 0), o, bold=True)
+    if moved:
+        canvas.restore()
 
     # 4) 全程坡度剖面迷你曲线
     series = getattr(r, "_gauge_series", None) or []

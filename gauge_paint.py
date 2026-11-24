@@ -38,7 +38,10 @@ def _cache_key(r, size: float, pct: float, idx: float, scale: float):
             rd(getattr(r, "gauge_brightness_pct", 100.0)),
             tuple(r.gauge_edge_top_color), tuple(r.gauge_edge_bottom_color),
             rd(r.gauge_value_size), rd(r.gauge_label_size),
-            rd(r.gauge_value_dy), rd(r.gauge_label_dy))
+            rd(r.gauge_value_dy), rd(r.gauge_label_dy),
+            rd(getattr(r, "gauge_inner_dx", 0.0)),
+            rd(getattr(r, "gauge_inner_dy", 0.0)),
+            rd(getattr(r, "gauge_inner_scale", 100.0)))
 
 
 def paint_gauge(painter, r, size: float, pct: float, idx: float) -> None:

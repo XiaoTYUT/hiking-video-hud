@@ -128,7 +128,8 @@ def _text_asc(px: float, bold: bool = False) -> float:
 
 # ═══════════════════════ 数据面板 ═══════════════════════
 
-_PANEL_BG_CACHE = {}     # (宽, 高, 圆角, 颜色, alpha, 行标签, 字号) → (skia.Image, 标签宽列表)
+_PANEL_BG_CACHE = {}     # (宽, 高, 圆角, 颜色, alpha) → skia.Image
+_PANEL_LABEL_CACHE = {}  # (宽, 高, 缩放, 标签) → (skia.Image, x, y)
 
 
 def panel_rows(r, ascent, dist_km, elapsed, elev, slope, pace):
@@ -161,38 +162,48 @@ def _src_image(canvas, img, x: float = 0.0, y: float = 0.0) -> None:
     canvas.drawImage(img, x, y, skia.SamplingOptions(), p)
 
 
-def _panel_static(r, w: float, h: float, rx: float, alpha: int,
-                  s: float, labels):
-    """静态底板 = 圆角背景 + 全部数据标题（标题内容不随帧变化）。
+def _panel_bg(w: float, h: float, rx: float, color, alpha: int):
+    """纯圆角底板（不含文字）；内容可单独平移/缩放。"""
+    key = (int(round(w)), int(round(h)), round(rx, 2), tuple(color), alpha)
+    img = _PANEL_BG_CACHE.get(key)
+    if img is None:
+        surf = _surface(key[0], key[1])
+        surf.getCanvas().drawRoundRect(
+            skia.Rect.MakeXYWH(0, 0, key[0], key[1]), rx, rx,
+            _fill(_c(tuple(color), alpha)))
+        img = surf.makeImageSnapshot()
+        if len(_PANEL_BG_CACHE) > 6:
+            _PANEL_BG_CACHE.clear()
+        _PANEL_BG_CACHE[key] = img
+    return img
 
-    标题文字若逐帧 drawImage 贴小位图，在这个 Skia 构建里是 ~100ns/px 的慢路径
-    （7 条标题在 2× 输出下要 8ms）；直接烘进底板后每帧只剩一次 kSrc 拷贝。
-    返回 (底图, 各标题宽度)。
+
+def _panel_labels(s: float, labels, widths):
+    """标签文字层（透明底），按字号缓存；内容偏移时整层一次绘制。
+
+    返回 (图层, 留白边距)；贴图位置由调用方按 pad 计算，避免外扩参数
+    变化时复用旧坐标。
     """
-    key = (int(round(w)), int(round(h)), round(rx, 2),
-           tuple(r.panel_bg_color), alpha, round(s, 3), tuple(labels))
-    hit = _PANEL_BG_CACHE.get(key)
-    if hit is not None:
-        return hit
-    surf = _surface(key[0], key[1])
-    c = surf.getCanvas()
-    c.drawRoundRect(skia.Rect.MakeXYWH(0, 0, key[0], key[1]), rx, rx,
-                    _fill(_c(tuple(r.panel_bg_color), alpha)))
     label_px = max(8, int(round(20 * s)))
+    lh = _text_h(label_px, True)
     ow = max(1.0, float(round(s)))
-    black = skia.ColorSetARGB(255, 0, 0, 0)
-    pad = (w - float(r.panel_bg_w) * s) / 2.0
-    widths = []
-    for i, label in enumerate(labels):
-        lw, _ = _text(c, label, pad + 16 * s,
-                      pad + PANEL_TOP_PAD * s + i * PANEL_ROW_H * s,
-                      label_px, skia.ColorSetARGB(255, 255, 255, 255),
-                      bold=True, outline=black, ow=ow)
-        widths.append(lw)
-    hit = (surf.makeImageSnapshot(), widths)
-    if len(_PANEL_BG_CACHE) > 6:
-        _PANEL_BG_CACHE.clear()
-    _PANEL_BG_CACHE[key] = hit
+    m = ow + 2 * s
+    bw = max(widths) + 2 * m if widths else 1.0
+    bh = (len(labels) - 1) * PANEL_ROW_H * s + lh + 2 * m
+    key = (int(round(bw)), int(round(bh)), round(s, 3), tuple(labels))
+    hit = _PANEL_LABEL_CACHE.get(key)
+    if hit is None:
+        surf = _surface(key[0], key[1])
+        c = surf.getCanvas()
+        black = skia.ColorSetARGB(255, 0, 0, 0)
+        for i, label in enumerate(labels):
+            _text(c, label, m, m + i * PANEL_ROW_H * s,
+                  label_px, skia.ColorSetARGB(255, 255, 255, 255),
+                  bold=True, outline=black, ow=ow)
+        hit = (surf.makeImageSnapshot(), m)
+        if len(_PANEL_LABEL_CACHE) > 8:
+            _PANEL_LABEL_CACHE.clear()
+        _PANEL_LABEL_CACHE[key] = hit
     return hit
 
 
@@ -202,6 +213,7 @@ def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
     """左上数据面板 → (PIL RGBA 图层, 背景外扩像素 pad)。
 
     图层原点 = 面板矩形左上角向左上偏移 pad（背景可外扩/内收，position 仍指数据区左上角）。
+    面板内容（标签 + 数值）可整体偏移/缩放，背景条保持不动。
     """
     rows = panel_rows(r, ascent, dist_km, elapsed, elev, slope, pace)
     if not rows:
@@ -218,15 +230,35 @@ def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
     surf = _surface(w, h)
     c = surf.getCanvas()
     a = int(round(max(0.0, min(100.0, r.panel_bg_alpha_pct)) * 255 / 100))
-    base, widths = _panel_static(r, w, h, max(2.0, 12 * s), a, s,
-                                 [row[0] for row in rows])
-    _src_image(c, base)
+    _src_image(c, _panel_bg(w, h, max(2.0, 12 * s),
+                            tuple(r.panel_bg_color), a))
+
+    label_px = max(8, int(round(20 * s)))
+    widths = [_text_w(row[0], label_px, True) for row in rows]
+    layer, lm = _panel_labels(s, [row[0] for row in rows], widths)
+    lx = pad + 16 * s - lm
+    ly = pad + PANEL_TOP_PAD * s - lm
+
+    cs = max(0.2, min(4.0, float(getattr(r, "panel_inner_scale", 100.0))
+                      / 100.0))
+    tx = float(getattr(r, "panel_inner_dx", 0.0)) * s
+    ty = float(getattr(r, "panel_inner_dy", 0.0)) * s
+    moved = tx or ty or abs(cs - 1.0) > 1e-6
+    if moved:
+        ax, ay = pad + bg_w / 2.0, pad + rect_h / 2.0
+        c.save()
+        c.translate(ax + tx, ay + ty)
+        c.scale(cs, cs)
+        c.translate(-ax, -ay)
+    c.drawImage(layer, int(round(lx)), int(round(ly)))
 
     value_px = max(8, int(round(24 * s)))
     for i, (_label, value, color) in enumerate(rows):
         x = pad + 16 * s
         y = pad + PANEL_TOP_PAD * s + i * PANEL_ROW_H * s
         _dtext(c, value, x + widths[i] + 10 * s, y - 6 * s, value_px, _c(color))
+    if moved:
+        c.restore()
     return _to_pil(surf), int(round(pad))
 
 
@@ -269,13 +301,32 @@ def _ring_progress(c, cx: float, cy: float, R: float, W: float,
         c.drawCircle(px, py, W / 2.0, _fill(color))
 
 
-def _paint_ring_circle(c, s: float, cur_km: float, total_km: float,
+def _inner_apply(c, r, key: str, ax: float, ay: float, k: float) -> bool:
+    """应用组件「内部内容」偏移/缩放（围绕 (ax, ay)），返回是否需要 restore。
+
+    偏移参数以该组件的设计基准保存，k = 当前绘制尺寸 / 设计尺寸。
+    """
+    cs = max(0.2, min(4.0,
+                      float(getattr(r, key + "_inner_scale", 100.0)) / 100.0))
+    tx = float(getattr(r, key + "_inner_dx", 0.0)) * k
+    ty = float(getattr(r, key + "_inner_dy", 0.0)) * k
+    if not (tx or ty or abs(cs - 1.0) > 1e-6):
+        return False
+    c.save()
+    c.translate(ax + tx, ay + ty)
+    c.scale(cs, cs)
+    c.translate(-ax, -ay)
+    return True
+
+
+def _paint_ring_circle(c, r, s: float, cur_km: float, total_km: float,
                        frac: float, pad: float, scale: float, pc: int):
     L = ring_circle_layout(s)
     cx, cy, R, W = L["cx"] + pad, L["cy"] + pad, L["R"], L["W"]
     stroke = max(1.0, float(round(scale)))
     _ring_progress(c, cx, cy, R, W, frac, pc, W)
 
+    moved = _inner_apply(c, r, "ring", cx, cy, s / 100.0)
     num_txt, unit_txt = f"{cur_km:.1f}", " km"
     ir = R - W / 2
     ratio = L["unit_ratio"]
@@ -306,9 +357,11 @@ def _paint_ring_circle(c, s: float, cur_km: float, total_km: float,
     _dtext(c, total_txt, cx, cy + total_dy - th / 2.0, tfs,
            skia.ColorSetARGB(220, 255, 255, 255),
            align="center", outline=black, ow=stroke)
+    if moved:
+        c.restore()
 
 
-def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
+def _paint_ring_capsule(c, r, s: float, cur_km: float, total_km: float,
                         frac: float, pad: float, scale: float, pc: int):
     L = ring_capsule_layout(s)
     w, h = L["w"], L["h"]
@@ -321,6 +374,10 @@ def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
     R, W = L["R"], L["W"]
     _ring_progress(c, cx, cy, R, W, frac, pc, W)
 
+    # 文字以右侧数字区中心为锚点，缩放时向该区域收拢
+    moved = _inner_apply(c, r, "ring",
+                         pad + L["num_x"] + (w - L["num_x"]) / 2.0,
+                         pad + h / 2.0, s / 100.0)
     pct_txt = f"{int(round(frac * 100))}%"
     ir = R - W / 2
     pfs = _fit_font_size(lambda fs: _text_w(pct_txt, fs, True),
@@ -347,6 +404,8 @@ def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
     _dtext(c, total_txt, nx + nw + gap, base, tfs,
            skia.ColorSetARGB(200, 255, 255, 255), outline=black, ow=stroke,
            valign="baseline")
+    if moved:
+        c.restore()
 
 
 def render_ring_rgba(r, size: float, idx: float, scale: float = 1.0):
@@ -363,9 +422,9 @@ def render_ring_rgba(r, size: float, idx: float, scale: float = 1.0):
 
     pc = _c(tuple(r.ring_progress_color))
     if r.progress_ring_style == "capsule":
-        _paint_ring_capsule(c, s, cur_km, total_km, frac, pad, scale, pc)
+        _paint_ring_capsule(c, r, s, cur_km, total_km, frac, pad, scale, pc)
     else:
-        _paint_ring_circle(c, s, cur_km, total_km, frac, pad, scale, pc)
+        _paint_ring_circle(c, r, s, cur_km, total_km, frac, pad, scale, pc)
     return _to_pil(surf), int(round(pad))
 
 
@@ -383,7 +442,10 @@ def _elev_base_key(r, ss: int):
             round(float(r.elev_max), 3),
             round(float(r.cum_dist[-1]), 3) if r.cum_dist else 0.0,
             round(float(getattr(r, "elev_stat_scale", 1.0)), 3),
-            round(float(getattr(r, "elev_axis_scale", 1.0)), 3))
+            round(float(getattr(r, "elev_axis_scale", 1.0)), 3),
+            round(float(getattr(r, "elev_inner_dx", 0.0)), 2),
+            round(float(getattr(r, "elev_inner_dy", 0.0)), 2),
+            round(float(getattr(r, "elev_inner_scale", 100.0)), 2))
 
 
 def _elev_base(r, ss: int):
@@ -446,6 +508,9 @@ def _elev_base(r, ss: int):
         line.lineTo(px, py)
     c.drawPath(line, _stroke(_c(ELEV_LINE), max(1.0, L["line_w"])))
 
+    # 内部数据文字（最高统计 / 刻度 / 里程）可整体偏移与缩放，曲线保持不动
+    moved = _inner_apply(c, r, "elev", pw / 2.0, ph / 2.0, ss)
+
     # 右上「最高海拔」
     stat = f"最高 {r.elev_max:.0f} m"
     stat_px = max(8, int(round(L["stat_size"]
@@ -469,6 +534,8 @@ def _elev_base(r, ss: int):
     _text(c, f"{r.cum_dist[-1] / 1000.0:.1f} km", x1, bottom_y, axis_px,
           _c((255, 255, 255, 160)), align="right",
           outline=_c((0, 0, 0, 160)), ow=stroke)
+    if moved:
+        c.restore()
 
     img = surf.makeImageSnapshot()
     if not isinstance(cache, dict):
@@ -548,8 +615,11 @@ def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
                          * getattr(r, "elev_title_scale", 1.0)))
     efs = _fit_px(etxt, title_px, max_tw, bold=True)
     efs = min(efs, max(8, int(round(y0 - L["title_y"] - 4 * L["k"]))))
+    moved = _inner_apply(c, r, "elev", pw / 2.0, ph / 2.0, ss)
     _dtext(c, etxt, L["pad_x"], L["title_y"], efs, _c(ELEV_PROGRESS),
            bold=True, outline=_c((0, 0, 0, 200)), ow=stroke)
+    if moved:
+        c.restore()
 
     return _to_pil(surf)
 

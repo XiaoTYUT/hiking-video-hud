@@ -1122,6 +1122,19 @@ class Renderer:
         self.hr_value_dy: float = 0.0
         self.hr_unit_size: float = 9.5               # 「bpm」字号（基准 px）
         self.hr_label_color: Tuple[int, int, int] = (147, 160, 180)
+        # 组件内部内容（数值/文字）整体偏移与缩放；偏移以各组件设计基准保存
+        self.panel_inner_dx: float = 0.0
+        self.panel_inner_dy: float = 0.0
+        self.panel_inner_scale: float = 100.0
+        self.gauge_inner_dx: float = 0.0
+        self.gauge_inner_dy: float = 0.0
+        self.gauge_inner_scale: float = 100.0
+        self.elev_inner_dx: float = 0.0
+        self.elev_inner_dy: float = 0.0
+        self.elev_inner_scale: float = 100.0
+        self.ring_inner_dx: float = 0.0
+        self.ring_inner_dy: float = 0.0
+        self.ring_inner_scale: float = 100.0
         self.hr_bpm: List[float] = []
         self.hr_beats: List[float] = []
         self.hr_max: float = hr_max_of(self.hr_age)
@@ -1309,6 +1322,17 @@ class Renderer:
                        ("hr_unit_size", 9.5),
                        ("hr_label_color", (147, 160, 180))):
             setattr(self, _k, getattr(self, _k, _d))
+        # 兼容旧快照：补齐组件内部内容偏移/缩放
+        for _k, _d in (("panel_inner_dx", 0.0), ("panel_inner_dy", 0.0),
+                       ("panel_inner_scale", 100.0),
+                       ("gauge_inner_dx", 0.0), ("gauge_inner_dy", 0.0),
+                       ("gauge_inner_scale", 100.0),
+                       ("elev_inner_dx", 0.0), ("elev_inner_dy", 0.0),
+                       ("elev_inner_scale", 100.0),
+                       ("ring_inner_dx", 0.0), ("ring_inner_dy", 0.0),
+                       ("ring_inner_scale", 100.0)):
+            setattr(self, _k, getattr(self, _k, _d))
+        self._elev_cache = {}
         self._hr_cache = None
         if not getattr(self, "hr_bpm", None):
             self.hr_recompute()

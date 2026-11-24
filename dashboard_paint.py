@@ -21,7 +21,10 @@ def _panel_key(r, ascent, dist_km, elapsed, elev, slope, pace, scale):
             tuple(r.panel_fields), rd(ascent), rd(dist_km), rd(elapsed),
             rd(elev), rd(slope), rd(pace), round(float(r.panel_bg_w), 2),
             round(float(r.panel_bg_pad), 2), tuple(r.panel_bg_color),
-            round(float(r.panel_bg_alpha_pct), 2))
+            round(float(r.panel_bg_alpha_pct), 2),
+            rd(getattr(r, "panel_inner_dx", 0.0)),
+            rd(getattr(r, "panel_inner_dy", 0.0)),
+            rd(getattr(r, "panel_inner_scale", 100.0)))
 
 
 def paint_panel(painter, r, ascent, dist_km, elapsed, elev, slope, pace):
