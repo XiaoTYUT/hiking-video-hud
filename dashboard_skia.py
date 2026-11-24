@@ -796,6 +796,65 @@ def hr_move_element(r, part: str, dx: float, dy: float,
         setattr(r, ay, getattr(r, ay) - (y1 - h + margin) / k)
 
 
+HR_SNAP_TOL = 5.0      # 子元素拖动吸附容差（卡片逻辑像素）
+
+
+def hr_snap_guides(r, part: str, idx_f: float, tol: float = HR_SNAP_TOL,
+                   hr_time=None):
+    """拖动子元素时吸附到卡片中线或其它子元素的边/中线。
+
+    返回 (dx, dy, guides)：dx/dy 为需追加的卡片逻辑像素位移；
+    guides = [(方向, 坐标, 是否卡片中线)]，"v" 为垂直线（x 固定），
+    "h" 为水平线（y 固定），坐标为卡片逻辑像素。
+    """
+    if part not in ("label", "value", "heart"):
+        return 0.0, 0.0, []
+    hr, beats = _hr_values(r, idx_f, hr_time)
+    _k, parts = hr_element_layout(r, hr, beats)
+    if part not in parts:
+        return 0.0, 0.0, []
+    pw, ph = float(r.hr_card_w), float(r.hr_card_h)
+    x0, y0, x1, y1 = parts[part]["rect"]
+    # 心形只吸附卡片中线；文字之间再按「左对左 / 中对中 / 右对右」互吸
+    others = [] if part == "heart" else [
+        p["rect"] for name, p in parts.items()
+        if name not in (part, "heart")]
+
+    def best(anchor, targets):
+        hit = None
+        for tv, is_center in targets:
+            d = tv - anchor
+            if abs(d) <= tol and (hit is None or abs(d) < abs(hit[0])):
+                hit = (d, tv, is_center)
+        return hit
+
+    def pick(anchors, center, edge_index):
+        hits = []
+        for i, av in enumerate(anchors):
+            targets = [(center, True)]
+            for rect in others:
+                targets.append((rect[edge_index[i]] if edge_index[i] is not None
+                                else (rect[0] + rect[2]) / 2.0, False))
+            hit = best(av, targets)
+            if hit is not None:
+                hits.append(hit)
+        return min(hits, key=lambda h: abs(h[0])) if hits else None
+
+    mv = pick((x0, (x0 + x1) / 2.0, x1), pw / 2.0, (0, None, 2))
+    mh = pick((y0, (y0 + y1) / 2.0, y1), ph / 2.0, (1, None, 3))
+    k = max(0.01, min(pw / 300.0, ph / 170.0))
+    guides = []
+    if mv is not None:
+        setattr(r, f"hr_{part}_dx",
+                getattr(r, f"hr_{part}_dx") + mv[0] / k)
+        guides.append(("v", mv[1], mv[2]))
+    if mh is not None:
+        setattr(r, f"hr_{part}_dy",
+                getattr(r, f"hr_{part}_dy") + mh[0] / k)
+        guides.append(("h", mh[1], mh[2]))
+    return (mv[0] if mv else 0.0), (mh[0] if mh else 0.0), guides
+
+
 def hr_scale_element(r, part: str, factor: float) -> None:
     """滚轮缩放单个子元素，范围与外观配置面板一致。"""
     spec = HR_ELEMENT_SIZE.get(part)

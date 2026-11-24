@@ -45,7 +45,8 @@ from renderer import (Renderer, format_duration,
                       _donkey_marker)
 from gauge_paint import paint_gauge
 from dashboard_paint import paint_panel
-from dashboard_skia import hr_hit_regions, hr_move_element, hr_scale_element
+from dashboard_skia import (hr_hit_regions, hr_move_element, hr_scale_element,
+                            hr_snap_guides)
 import hud_style as HS
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -295,6 +296,18 @@ def _notify_main_scale(item, kind: str, value: float) -> None:
         p._on_preview_scaled(kind, value)
 
 
+def _wheel_dy(event) -> float:
+    """兼容 QGraphicsSceneWheelEvent 与 QWheelEvent 的滚轮方向。
+
+    QGraphicsItem 收到的场景滚轮事件在当前 PyQt5 绑定里只有 delta()，
+    没有 angleDelta()；QWidget/视图事件两种都有，统一走这里避免崩溃。
+    """
+    try:
+        return float(event.delta())
+    except AttributeError:
+        return float(event.angleDelta().y())
+
+
 # ─────────────────────── 可拖拽轨迹 Item ───────────────────────
 
 class DraggablePathItem(QGraphicsPathItem):
@@ -404,7 +417,7 @@ class DataPanelItem(QGraphicsRectItem):
         return cls.TOP_PAD + (n - 1) * cls.ROW_H + cls.LAST_H + cls.BOTTOM_PAD
 
     def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         # 不用 Qt setScale：缩放由 _s 驱动 rect+paint 统一变化，
         # 避免“Qt 变换 × paint 内 s”双重放大导致文字溢出、标签被数值遮挡
         # 下限 0.5：字号有 8px 最小可读下限，再小会导致标签与数值重叠
@@ -553,7 +566,7 @@ class MapPanelItem(QGraphicsRectItem):
         self.update()
 
     def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         self._s = max(0.3, min(6.0, self._s * factor))
         size = self.renderer.map_size * self._s
         self.setRect(0, 0, size, size)
@@ -637,7 +650,7 @@ class SlopeGaugeItem(QGraphicsRectItem):
         self.setAcceptHoverEvents(True)
 
     def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         size = max(60.0, min(600.0, self.renderer.slope_gauge_size * factor))
         self.renderer.slope_gauge_size = size
         fw, fh = gauge_footprint(self.renderer.gauge_style, size)
@@ -773,7 +786,7 @@ class ElevProfileItem(QGraphicsRectItem):
 
     def wheelEvent(self, event):
         r = self.renderer
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         ratio = r.elev_profile_h / max(1.0, r.elev_profile_w)
         w = max(220.0, min(1400.0, r.elev_profile_w * factor))
         h = max(90.0, min(800.0, w * ratio))
@@ -909,7 +922,7 @@ class ProgressRingItem(QGraphicsRectItem):
         self._relayout()
 
     def wheelEvent(self, event):
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         r = self.renderer
         size = max(60.0, min(600.0, float(r.progress_ring_size) * factor))
         r.progress_ring_size = size
@@ -979,6 +992,7 @@ class HeartCardItem(QGraphicsRectItem):
         self._hover_part = None
         self._active_part = None
         self._last_part_pos = None
+        self._guides = []                    # 拖动子元素时的对齐辅助线
         self._cache = None                   # 静态底图缓存（本 item 私有）
         self.setPos(renderer.hr_card_pos[0], renderer.hr_card_pos[1])
         self.setBrush(QBrush(Qt.NoBrush))
@@ -1070,7 +1084,7 @@ class HeartCardItem(QGraphicsRectItem):
 
     def wheelEvent(self, event):
         r = self.renderer
-        factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
         part = self._part_at(event.pos())
         if part is not None:
             hr_scale_element(r, part, factor)
@@ -1110,6 +1124,9 @@ class HeartCardItem(QGraphicsRectItem):
             hr_move_element(self.renderer, self._active_part,
                             delta.x(), delta.y(),
                             self.renderer.preview_index())
+            _dx, _dy, self._guides = hr_snap_guides(
+                self.renderer, self._active_part,
+                self.renderer.preview_index())
             self._last_part_pos = pos
             self._part_changed()
             event.accept()
@@ -1120,6 +1137,7 @@ class HeartCardItem(QGraphicsRectItem):
         if self._active_part is not None:
             self._active_part = None
             self._last_part_pos = None
+            self._guides = []
             self.update()
             event.accept()
             return
@@ -1183,6 +1201,18 @@ class HeartCardItem(QGraphicsRectItem):
                                     Qt.DashLine))
                 x0, y0, x1, y1 = regions[part]
                 painter.drawRect(QRectF(x0, y0, x1 - x0, y1 - y0))
+
+        # 对齐辅助线：卡片中线高亮，子元素之间用橙色虚线
+        if self._guides:
+            w, h = self.rect().width(), self.rect().height()
+            for direction, pos, is_center in self._guides:
+                painter.setPen(QPen(QColor(90, 225, 255, 225) if is_center
+                                    else QColor(255, 170, 70, 210), 1,
+                                    Qt.DashLine))
+                if direction == "v":
+                    painter.drawLine(QPointF(pos, 0.0), QPointF(pos, h))
+                else:
+                    painter.drawLine(QPointF(0.0, pos), QPointF(w, pos))
 
 
 # ─────────────────────── CanvasView ───────────────────────

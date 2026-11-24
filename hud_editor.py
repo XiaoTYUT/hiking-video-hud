@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image
-from PyQt5.QtCore import QPoint, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QFileDialog, QGridLayout, QHBoxLayout,
@@ -27,7 +27,8 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog, QDoubleSpinBox,
                              QSpinBox, QTextEdit, QVBoxLayout, QWidget)
 
 from appearance_dialog import AppearanceDialog
-from dashboard_skia import hr_hit_regions, hr_move_element, hr_scale_element
+from dashboard_skia import (hr_hit_regions, hr_move_element, hr_scale_element,
+                            hr_snap_guides)
 from node_editor import NodeEditorDialog
 from track_map_dialog import TrackMapDialog
 import clip_hud as C
@@ -78,6 +79,7 @@ class HudCanvas(QWidget):
         self.ratio = "16:9"
         self.current = ""
         self.current_part = None
+        self._guides = []
         self._drag: tuple[str, QPoint, str | None] | None = None
         self.setMinimumSize(420, 420)
         self.setMouseTracking(True)
@@ -99,6 +101,7 @@ class HudCanvas(QWidget):
         self.renderer = None
         self.current = ""
         self.current_part = None
+        self._guides = []
         self.update()
 
     def _view_scale(self) -> float:
@@ -218,6 +221,8 @@ class HudCanvas(QWidget):
         if part is not None:
             hr_move_element(self.renderer, part, dx, dy,
                             self.renderer.preview_index())
+            _gdx, _gdy, self._guides = hr_snap_guides(
+                self.renderer, part, self.renderer.preview_index())
         else:
             self._move(key, dx, dy)
         self._drag = (key, ev.pos(), part)
@@ -226,6 +231,8 @@ class HudCanvas(QWidget):
 
     def mouseReleaseEvent(self, ev):
         self._drag = None
+        self._guides = []
+        self.update()
 
     def wheelEvent(self, ev):
         if self.renderer is None:
@@ -311,6 +318,20 @@ class HudCanvas(QWidget):
                                   o.y() + part_rect.y() * s,
                                   part_rect.width() * s,
                                   part_rect.height() * s))
+        if self._guides and self.renderer is not None:
+            r = self.renderer
+            cx0 = o.x() + r.hr_card_pos[0] * s
+            cy0 = o.y() + r.hr_card_pos[1] * s
+            cw, ch = r.hr_card_w * s, r.hr_card_h * s
+            for direction, pos, is_center in self._guides:
+                p.setPen(QPen(QColor(90, 225, 255, 225) if is_center
+                              else QColor(255, 170, 70, 210), 1, Qt.DashLine))
+                if direction == "v":
+                    x = cx0 + pos * s
+                    p.drawLine(QPointF(x, cy0), QPointF(x, cy0 + ch))
+                else:
+                    y = cy0 + pos * s
+                    p.drawLine(QPointF(cx0, y), QPointF(cx0 + cw, y))
 
 
 class BakeWorker(QThread):
