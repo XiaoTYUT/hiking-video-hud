@@ -934,6 +934,10 @@ def hr_scale_element(r, part: str, factor: float) -> None:
         return
     attr, lo, hi = spec
     setattr(r, attr, max(lo, min(hi, float(getattr(r, attr)) * factor)))
+    if part == "heart":
+        # 心跳声呐：外围脉冲圈跟着心形同步缩放
+        r.hr_pulse_scale = max(20.0, min(
+            300.0, float(r.hr_pulse_scale) * factor))
 
 
 def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
