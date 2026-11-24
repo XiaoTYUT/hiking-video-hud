@@ -707,6 +707,15 @@ def gauge_profile_layout(size: float) -> dict:
     }
 
 
+# ─────────────── 数据面板布局（渲染端与 GUI 预览共用，保证 WYSIWYG） ───────────────
+
+PANEL_BASE_W = 320                       # 数据区基准宽度
+PANEL_TOP_PAD = 18                       # 顶部内边距
+PANEL_ROW_H = 32                         # 行距
+PANEL_LAST_H = 26                        # 末行高度
+PANEL_BOTTOM_PAD = 30                    # 底部内边距
+
+
 # ─────────────── 进度环（当前里程 / 全程里程）布局与配色（渲染端与 GUI 预览共用） ───────────────
 
 RING_PROGRESS_DEFAULT = (255, 200, 60)   # 进度弧默认暖黄（与海拔一览图进度同色）
@@ -1375,7 +1384,7 @@ class Renderer:
         elev = self._interp_elev(idx_f)
         slope = interp_at(self.slope_pct, idx_f)
         pace = interp_at(self.pace_s, idx_f)
-        self._draw_panel(d, ascent, dist_km, elapsed, elev, slope, pace)
+        self._draw_panel(img, d, ascent, dist_km, elapsed, elev, slope, pace)
 
         # 3b) 动态坡度仪（独立于数据面板，可单独拖动/调大小）
         self._draw_slope_gauge(img, idx_f)
@@ -1487,62 +1496,17 @@ class Renderer:
             return pts[-1][2]
         return pts[j][2] + (pts[j + 1][2] - pts[j][2]) * (jf - j)
 
-    def _draw_panel(self, d: ImageDraw.ImageDraw, ascent: float,
-                    dist_km: float, elapsed: float, elev: float,
-                    slope: float = 0.0, pace: float | None = None) -> None:
-        px, py = self.panel_pos
-
-        # 未勾选任何数据项时不绘制面板
-        if not self.panel_fields:
+    def _draw_panel(self, img: Image.Image, d: ImageDraw.ImageDraw,
+                    ascent: float, dist_km: float, elapsed: float,
+                    elev: float, slope: float, pace: float) -> None:
+        """左上数据面板：Skia 离屏渲染后与整帧 alpha 合成（与 GUI 预览共用代码）。"""
+        from dashboard_skia import render_panel_rgba
+        layer, pad = render_panel_rgba(self, ascent, dist_km, elapsed,
+                                       elev, slope, pace)
+        if layer is None:
             return
-
-        big_font = load_font(int(24 * self.panel_scale))
-        small_font = load_font(int(20 * self.panel_scale), bold=True)
-
-        # 面板背景：宽度 / 外扩边距 / 颜色 / 不透明度 四项互相独立（pad 负值 = 向内收）
-        n = len(self.panel_fields)
-        panel_h = (18 + (n - 1) * 32 + 26 + 30) * self.panel_scale
-        bg_w = self.panel_bg_w * self.panel_scale
-        pad = self.panel_bg_pad * self.panel_scale
-        r, g, b = self.panel_bg_color
-        a = int(round(max(0.0, min(100.0, self.panel_bg_alpha_pct)) * 255 / 100))
-        d.rounded_rectangle(
-            (px - pad, py - pad, px + bg_w + pad, py + panel_h + pad),
-            radius=max(2, int(round(12 * self.panel_scale))),
-            fill=(r, g, b, a))
-
-        row_h = int(32 * self.panel_scale)
-        line_start_y = py + 18 * self.panel_scale
-        # when 时间轴 → 两个时长口径的线性映射（首 0、末值锚定元数据）
-        #   pig(when=压缩运动轴): 比例≈1，运动耗时≈elapsed；总耗时按墙钟放大
-        #   cat(when=墙钟):       总耗时≈elapsed；运动耗时按运动/墙钟比例缩小
-        k = (elapsed / self.when_span_s) if self.when_span_s > 0 else 0.0
-        active_elapsed = self.total_active_s * k
-        wall_elapsed = self.total_wall_s * k
-        all_rows = [
-            ("当前海拔", f"{elev:.0f} m",          (200, 160, 255, 255)),
-            ("当前坡度", f"{slope:+.0f}%",         (255, 170, 200, 255)),
-            ("累计爬升", f"{ascent:.1f} m",         (80, 220, 120, 255)),
-            ("已行里程", f"{dist_km:.2f} km",        (255, 210,  90, 255)),
-            ("当前配速", format_pace(pace),          (140, 255, 220, 255)),
-            ("运动耗时", format_duration(active_elapsed), (120, 200, 255, 255)),
-            ("总耗时",   format_duration(wall_elapsed),  (255, 150, 80, 255)),
-        ]
-        fields = set(self.panel_fields)
-        rows = [r for r in all_rows if r[0] in fields]
-        for i, (label, value, color) in enumerate(rows):
-            y = line_start_y + i * row_h
-            # 数据标题：粗体黑边白字（stroke 随面板缩放）
-            d.text((px + 16 * self.panel_scale, y), label,
-                   fill=(255, 255, 255, 255), font=small_font,
-                   stroke_width=max(1, int(round(self.panel_scale))),
-                   stroke_fill=(0, 0, 0, 255))
-            lb = d.textbbox((0, 0), label, font=small_font)
-            label_w = lb[2] - lb[0]
-            # 数值紧跟标签右侧，间距 10*scale
-            d.text((px + 16 * self.panel_scale + label_w + 10 * self.panel_scale,
-                    y - int(6 * self.panel_scale)),
-                   value, fill=color, font=big_font)
+        self._blit_clipped(img, layer,
+                           (self.panel_pos[0] - pad, self.panel_pos[1] - pad), 1)
 
     # ── 动态坡度仪 ──
 

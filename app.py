@@ -40,8 +40,11 @@ from renderer import (Renderer, format_duration, format_pace,
                       GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
                       gauge_footprint,
                       ring_footprint, RING_PROGRESS_DEFAULT,
+                      PANEL_BASE_W, PANEL_TOP_PAD, PANEL_ROW_H,
+                      PANEL_LAST_H, PANEL_BOTTOM_PAD,
                       _donkey_marker)
 from gauge_paint import paint_gauge
+from dashboard_paint import paint_panel
 import hud_style as HS
 from appearance_dialog import AppearanceDialog
 from node_editor import NodeEditorDialog
@@ -373,9 +376,10 @@ def _panel_span_h(r) -> float:
 
 
 class DataPanelItem(QGraphicsRectItem):
-    BASE_W = 320
+    BASE_W = PANEL_BASE_W
     # 布局基准（与 renderer._draw_panel 同构）：顶 18 + 行距 32 + 行高 26 + 底 30
-    TOP_PAD, ROW_H, LAST_H, BOTTOM_PAD = 18, 32, 26, 30
+    TOP_PAD, ROW_H = PANEL_TOP_PAD, PANEL_ROW_H
+    LAST_H, BOTTOM_PAD = PANEL_LAST_H, PANEL_BOTTOM_PAD
 
     def __init__(self, renderer: Renderer):
         super().__init__(0, 0, self.BASE_W, self._base_h(renderer))
@@ -446,79 +450,18 @@ class DataPanelItem(QGraphicsRectItem):
         _notify_main_scale(self, "panel", self._s)
 
     def paint(self, painter, option, widget=None):
-        # 布局与 renderer._draw_panel 完全同构：背景/字号/间距全部 = 基准值 * s，
-        # 缩放时等比例变化，标签与数值永不互相遮挡
-        s = self._s
-
-        # 半透明圆角背景（宽度/边距/颜色/不透明度独立可调）+ 数据文本
-        # rect 本身仍作拖拽命中区域
-
-        ascent = self.renderer.cum_ascent[-1]
-        dist_km = self.renderer.cum_dist[-1] / 1000.0
-        elev = self.renderer.points_smoothed[-1][2]
-        slope = self.renderer.slope_pct[-1]
-        pace = self.renderer.pace_s[-1]
-
-        # setPixelSize 与视频端 PIL 像素字号一致，保证所见即所得
-        big_font = QFont("Microsoft YaHei")
-        big_font.setPixelSize(max(8, int(24 * s)))
-        small_font = QFont("Microsoft YaHei")
-        small_font.setPixelSize(max(8, int(20 * s)))
-        small_font.setBold(True)   # 粗体标题：与视频端 msyhbd 一致
-
-        # 预览显示终值：运动耗时/总耗时按元数据口径（与视频末帧一致）
-        rows_all = [
-            ("当前海拔", f"{elev:.0f} m",          QColor(200, 160, 255)),
-            ("当前坡度", f"{slope:+.0f}%",         QColor(255, 170, 200)),
-            ("累计爬升", f"{ascent:.1f} m",         QColor(80, 220, 120)),
-            ("已行里程", f"{dist_km:.2f} km",        QColor(255, 210, 90)),
-            ("当前配速", format_pace(pace),          QColor(140, 255, 220)),
-            ("运动耗时", format_duration(self.renderer.total_active_s), QColor(120, 200, 255)),
-            ("总耗时",   format_duration(self.renderer.total_wall_s), QColor(255, 150, 80)),
-        ]
-        fields = set(self.renderer.panel_fields)
-        rows = [r for r in rows_all if r[0] in fields]
-        if not rows:
+        # 与视频端共用 dashboard_skia.render_panel_rgba（Skia 抗锯齿，WYSIWYG）
+        r = self.renderer
+        if not r.panel_fields:
             return
-        row_h = 32 * s
-        fm_small = QFontMetrics(small_font)
-        fm_big = QFontMetrics(big_font)
-        ow = max(1, int(round(s)))   # 黑边宽度（与视频端 stroke 一致）
-
-        # 面板背景：宽度 / 外扩边距 / 颜色 / 不透明度 四项互相独立（与视频端一致）
-        painter.setRenderHint(QPainter.Antialiasing, True)
-        painter.setPen(Qt.NoPen)
-        pad = self.renderer.panel_bg_pad * s
-        bg_w = self.renderer.panel_bg_w * s
-        c = self.renderer.panel_bg_color
-        a = int(round(max(0.0, min(100.0, self.renderer.panel_bg_alpha_pct)) * 255 / 100))
-        painter.setBrush(QColor(int(c[0]), int(c[1]), int(c[2]), a))
-        painter.drawRoundedRect(
-            QRectF(-pad, -pad,
-                   bg_w + 2 * pad,
-                   self.rect().height() + 2 * pad),
-            12 * s, 12 * s)
-        painter.setBrush(Qt.NoBrush)
-
-        for i, (label, value, color) in enumerate(rows):
-            y = 18 * s + i * row_h
-            # 数据标题：粗体黑边白字（8 方向偏移近似 PIL stroke）
-            label_rect = QRectF(16 * s, y, 150 * s, 24 * s)
-            painter.setFont(small_font)
-            for dx, dy in [(-ow, 0), (ow, 0), (0, -ow), (0, ow),
-                          (-ow, -ow), (ow, -ow), (-ow, ow), (ow, ow)]:
-                painter.setPen(QColor(0, 0, 0, 255))
-                painter.drawText(label_rect.translated(dx, dy),
-                                 Qt.AlignLeft | Qt.AlignTop, label)
-            painter.setPen(QColor(255, 255, 255, 255))
-            painter.drawText(label_rect, Qt.AlignLeft | Qt.AlignTop, label)
-            painter.setPen(color)
-            painter.setFont(big_font)
-            # 数值紧跟标签右侧，间距 10*s（与视频端一致）
-            lx = 16 * s + fm_small.horizontalAdvance(label) + 10 * s
-            vw = fm_big.horizontalAdvance(value)
-            painter.drawText(QRectF(lx, y - 6 * s, vw + 8, 32 * s),
-                             Qt.AlignLeft | Qt.AlignTop, value)
+        ascent = r.cum_ascent[-1]
+        dist_km = r.cum_dist[-1] / 1000.0
+        elev = r.points_smoothed[-1][2]
+        slope = r.slope_pct[-1]
+        pace = r.pace_s[-1]
+        # 预览显示终值：运动耗时/总耗时按元数据口径（与视频末帧一致）
+        elapsed = r.when_span_s if r.when_span_s > 0 else 1.0
+        paint_panel(painter, r, ascent, dist_km, elapsed, elev, slope, pace)
 
 
 # ─────────────────────── 可拖拽地图导航面板 Item ───────────────────────

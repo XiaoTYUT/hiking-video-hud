@@ -288,6 +288,7 @@ class DashboardHud:
         if self.show_trajectory:
             r._draw_track_layer(img, d, idx_f)
         r._draw_panel(
+            img,
             d,
             R.interp_at(r.cum_ascent, idx_f),
             R.interp_at(r.cum_dist, idx_f) / 1000.0,

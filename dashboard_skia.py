@@ -1,0 +1,718 @@
+"""仪表盘组件（数据面板 / 进度环 / 海拔剖面 / 心率卡）的 Skia 渲染实现。
+
+与 gauge_skia 同样的理由：PIL ImageDraw 没有几何抗锯齿，QPainter 需要 Qt 应用实例；
+Skia 的圆弧、圆角、折线、文字全部解析抗锯齿，且能直接输出预乘 RGBA 位图，
+视频端与 GUI 预览共用同一份代码（WYSIWYG）。
+
+约定：
+- 每个 render_*_rgba 都接受 scale（视频端 = 输出超采样倍率，GUI = 画布缩放 × DPR），
+  内部所有几何尺寸按 scale 放大，返回 PIL RGBA 图。
+- 静态底图（面板背景 / 海拔剖面底 / 卡底）按 scale 分档缓存，逐帧只叠加动态内容。
+"""
+
+from __future__ import annotations
+
+import math
+
+import skia
+from PIL import Image
+
+from renderer import (
+    ELEV_BG, ELEV_BORDER, ELEV_GRID, ELEV_LINE, ELEV_PROGRESS,
+    ELEV_AREA_TOP, ELEV_AREA_BOTTOM,
+    RING_TRACK, RING_CAPSULE_BG,
+    PANEL_TOP_PAD, PANEL_ROW_H, PANEL_LAST_H, PANEL_BOTTOM_PAD,
+    ring_footprint, ring_circle_layout, ring_capsule_layout,
+    elev_profile_layout, elev_profile_range,
+    HR_ZONE_COLORS, HR_ZONE_NAMES, HR_WAVE_WINDOW_S,
+    ecg_wave, hr_zone_index,
+    format_pace, format_duration,
+    _fit_font_size, _pct_alpha,
+)
+from gauge_skia import _font, _fill, _stroke, _text_bitmap, _fit_px
+
+
+# ─────────────────────── Skia 小工具 ───────────────────────
+
+def _c(rgb, alpha=None) -> int:
+    """PIL 颜色 → Skia ARGB（4 元组时第 4 位即 alpha）。"""
+    a = alpha if alpha is not None else (rgb[3] if len(rgb) > 3 else 255)
+    return skia.ColorSetARGB(int(max(0, min(255, a))),
+                             int(max(0, min(255, rgb[0]))),
+                             int(max(0, min(255, rgb[1]))),
+                             int(max(0, min(255, rgb[2]))))
+
+
+def _surface(w: int, h: int):
+    """预乘 raster 表面（Skia 原生合成格式，绘制/导出最快）。"""
+    info = skia.ImageInfo.Make(max(1, int(w)), max(1, int(h)),
+                               skia.kRGBA_8888_ColorType, skia.kPremul_AlphaType)
+    surf = skia.Surface.MakeRaster(info)
+    surf.getCanvas().clear(0)
+    return surf
+
+
+def _to_pil(surf) -> Image.Image:
+    raw = surf.makeImageSnapshot().tobytes()
+    return Image.frombytes("RGBa", (surf.width(), surf.height()), raw).convert("RGBA")
+
+
+def _text(canvas, text: str, x: float, y: float, px: float, color: int,
+          bold: bool = False, outline: int = None, ow: float = 0.0,
+          align: str = "left", valign: str = "top"):
+    """文字（描边 + 填充），返回 (宽, 高)。
+
+    align: left/center/right（x 为对应锚点）
+    valign: top（y 为 asender 顶部，与 PIL text 的 (x,y) 同义）/
+            center（y 为文本框几何中心）/ baseline
+    """
+    img, pad, w, asc, desc = _text_bitmap(text, px, bold, color, outline, ow)
+    if align == "center":
+        x0 = x - w / 2.0
+    elif align == "right":
+        x0 = x - w
+    else:
+        x0 = x
+    if valign == "center":
+        y0 = y - (asc + desc) / 2.0
+    elif valign == "baseline":
+        y0 = y - asc
+    else:
+        y0 = y
+    canvas.drawImage(img, int(round(x0)) - pad, int(round(y0)) - pad)
+    return w, asc + desc
+
+
+def _text_w(text: str, px: float, bold: bool = False) -> float:
+    return _font(px, bold).measureText(text)
+
+
+def _dtext(canvas, text: str, x: float, y: float, px: float, color: int,
+           bold: bool = False, outline: int = None, ow: float = 0.0,
+           align: str = "left", valign: str = "top"):
+    """逐帧变化的文字：直接 drawString（不做位图缓存，避免缓存抖动）。
+
+    数值类文字多为 ASCII，直接光栅化比「建表面 + 快照」的小位图便宜一个量级。
+    """
+    f = _font(px, bold)
+    m = f.getMetrics()
+    asc, desc = -m.fAscent, m.fDescent
+    w = f.measureText(text)
+    if align == "center":
+        x0 = x - w / 2.0
+    elif align == "right":
+        x0 = x - w
+    else:
+        x0 = x
+    if valign == "center":
+        base = y + (asc - desc) / 2.0
+    else:
+        base = y + asc
+    if outline is not None and ow > 0:
+        canvas.drawString(text, x0, base, f,
+                          _stroke(outline, ow * 2.0, skia.Paint.kRound_Cap))
+    canvas.drawString(text, x0, base, f, _fill(color))
+    return w, asc + desc
+
+
+def _text_h(px: float, bold: bool = False) -> float:
+    m = _font(px, bold).getMetrics()
+    return (-m.fAscent) + m.fDescent
+
+
+# ═══════════════════════ 数据面板 ═══════════════════════
+
+_PANEL_BG_CACHE = {}     # (宽, 高, 圆角, 颜色, alpha, 行标签, 字号) → (skia.Image, 标签宽列表)
+
+
+def panel_rows(r, ascent, dist_km, elapsed, elev, slope, pace):
+    """面板行内容（标签 / 数值 / 颜色）；视频与 GUI 预览共用。"""
+    # when 时间轴 → 两个时长口径的线性映射（首 0、末值锚定元数据）
+    k = (elapsed / r.when_span_s) if r.when_span_s > 0 else 0.0
+    active_elapsed = r.total_active_s * k
+    wall_elapsed = r.total_wall_s * k
+    all_rows = [
+        ("当前海拔", f"{elev:.0f} m",          (200, 160, 255, 255)),
+        ("当前坡度", f"{slope:+.0f}%",         (255, 170, 200, 255)),
+        ("累计爬升", f"{ascent:.1f} m",         (80, 220, 120, 255)),
+        ("已行里程", f"{dist_km:.2f} km",        (255, 210,  90, 255)),
+        ("当前配速", format_pace(pace),          (140, 255, 220, 255)),
+        ("运动耗时", format_duration(active_elapsed), (120, 200, 255, 255)),
+        ("总耗时",   format_duration(wall_elapsed),  (255, 150, 80, 255)),
+    ]
+    fields = set(r.panel_fields)
+    return [row for row in all_rows if row[0] in fields]
+
+
+def _src_image(canvas, img, x: float = 0.0, y: float = 0.0) -> None:
+    """以「覆盖」模式贴静态底图：不透明/半透明像素直接拷贝，不做逐像素混合。
+
+    Skia 对大面积半透明源做 SrcOver 合成约 100ns/px（面板/剖面/卡底几十万像素
+    时每帧几毫秒）；kSrc 是纯拷贝，快一个数量级。
+    """
+    p = skia.Paint()
+    p.setBlendMode(skia.BlendMode.kSrc)
+    canvas.drawImage(img, x, y, skia.SamplingOptions(), p)
+
+
+def _panel_static(r, w: float, h: float, rx: float, alpha: int,
+                  s: float, labels):
+    """静态底板 = 圆角背景 + 全部数据标题（标题内容不随帧变化）。
+
+    标题文字若逐帧 drawImage 贴小位图，在这个 Skia 构建里是 ~100ns/px 的慢路径
+    （7 条标题在 2× 输出下要 8ms）；直接烘进底板后每帧只剩一次 kSrc 拷贝。
+    返回 (底图, 各标题宽度)。
+    """
+    key = (int(round(w)), int(round(h)), round(rx, 2),
+           tuple(r.panel_bg_color), alpha, round(s, 3), tuple(labels))
+    hit = _PANEL_BG_CACHE.get(key)
+    if hit is not None:
+        return hit
+    surf = _surface(key[0], key[1])
+    c = surf.getCanvas()
+    c.drawRoundRect(skia.Rect.MakeXYWH(0, 0, key[0], key[1]), rx, rx,
+                    _fill(_c(tuple(r.panel_bg_color), alpha)))
+    label_px = max(8, int(round(20 * s)))
+    ow = max(1.0, float(round(s)))
+    black = skia.ColorSetARGB(255, 0, 0, 0)
+    pad = (w - float(r.panel_bg_w) * s) / 2.0
+    widths = []
+    for i, label in enumerate(labels):
+        lw, _ = _text(c, label, pad + 16 * s,
+                      pad + PANEL_TOP_PAD * s + i * PANEL_ROW_H * s,
+                      label_px, skia.ColorSetARGB(255, 255, 255, 255),
+                      bold=True, outline=black, ow=ow)
+        widths.append(lw)
+    hit = (surf.makeImageSnapshot(), widths)
+    if len(_PANEL_BG_CACHE) > 6:
+        _PANEL_BG_CACHE.clear()
+    _PANEL_BG_CACHE[key] = hit
+    return hit
+
+
+def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
+                      elev: float, slope: float, pace: float,
+                      scale: float = 1.0):
+    """左上数据面板 → (PIL RGBA 图层, 背景外扩像素 pad)。
+
+    图层原点 = 面板矩形左上角向左上偏移 pad（背景可外扩/内收，position 仍指数据区左上角）。
+    """
+    rows = panel_rows(r, ascent, dist_km, elapsed, elev, slope, pace)
+    if not rows:
+        return None, 0
+    s = float(r.panel_scale) * max(0.05, float(scale))
+    n = len(r.panel_fields)
+    rect_h = (PANEL_TOP_PAD + (n - 1) * PANEL_ROW_H
+              + PANEL_LAST_H + PANEL_BOTTOM_PAD) * s
+    bg_w = float(r.panel_bg_w) * s
+    pad = float(r.panel_bg_pad) * s
+    w = bg_w + 2 * pad
+    h = rect_h + 2 * pad
+
+    surf = _surface(w, h)
+    c = surf.getCanvas()
+    a = int(round(max(0.0, min(100.0, r.panel_bg_alpha_pct)) * 255 / 100))
+    base, widths = _panel_static(r, w, h, max(2.0, 12 * s), a, s,
+                                 [row[0] for row in rows])
+    _src_image(c, base)
+
+    value_px = max(8, int(round(24 * s)))
+    for i, (_label, value, color) in enumerate(rows):
+        x = pad + 16 * s
+        y = pad + PANEL_TOP_PAD * s + i * PANEL_ROW_H * s
+        _dtext(c, value, x + widths[i] + 10 * s, y - 6 * s, value_px, _c(color))
+    return _to_pil(surf), int(round(pad))
+
+
+# ═══════════════════════ 进度环 ═══════════════════════
+
+def _ring_progress(c, cx: float, cy: float, R: float, W: float,
+                   frac: float, color: int, track_w: float):
+    """轨道整圆 + 进度弧（顶部 12 点起顺时针）+ 圆头端帽。"""
+    c.drawCircle(cx, cy, R, _stroke(_c(RING_TRACK), track_w))
+    if frac <= 0:
+        return
+    rect = skia.Rect.MakeLTRB(cx - R, cy - R, cx + R, cy + R)
+    end = -90.0 + 360.0 * frac
+    c.drawArc(rect, -90.0, 360.0 * frac, False,
+              _stroke(color, W, skia.Paint.kButt_Cap))
+    for ang in (-90.0, end):
+        px = cx + R * math.cos(math.radians(ang))
+        py = cy + R * math.sin(math.radians(ang))
+        c.drawCircle(px, py, W / 2.0, _fill(color))
+
+
+def _paint_ring_circle(c, s: float, cur_km: float, total_km: float,
+                       frac: float, pad: float, scale: float, pc: int):
+    L = ring_circle_layout(s)
+    cx, cy, R, W = L["cx"] + pad, L["cy"] + pad, L["R"], L["W"]
+    stroke = max(1.0, float(round(scale)))
+    _ring_progress(c, cx, cy, R, W, frac, pc, W)
+
+    num_txt, unit_txt = f"{cur_km:.1f}", " km"
+    ir = R - W / 2
+    ratio = L["unit_ratio"]
+    group_w = lambda fs: (_text_w(num_txt, fs, True)
+                          + _text_w(unit_txt, max(8, int(round(fs * ratio))), True))
+    num_dy = L["num_dy"]
+    max_num_w = 2.0 * math.sqrt(max(ir * ir - num_dy * num_dy, 100.0))
+    nfs = _fit_font_size(group_w, int(round(L["num_size"])), max_num_w)
+    ufs = max(8, int(round(nfs * ratio)))
+    nw, nh = _text_w(num_txt, nfs, True), _text_h(nfs, True)
+    uw, uh = _text_w(unit_txt, ufs, True), _text_h(ufs, True)
+    x0 = cx - (nw + uw) / 2.0
+    # 数字与单位底部对齐（与旧版一致）
+    y_top = cy + num_dy - nh / 2.0
+    black = skia.ColorSetARGB(255, 0, 0, 0)
+    _text(c, num_txt, x0, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
+          bold=True, outline=black, ow=stroke)
+    _text(c, unit_txt, x0 + nw, y_top + nh - uh, ufs,
+          skia.ColorSetARGB(230, 255, 255, 255), bold=True,
+          outline=black, ow=stroke)
+
+    total_txt = f"全程 {total_km:.1f} km"
+    total_dy = L["total_dy"]
+    max_tw = 2.0 * math.sqrt(max(ir * ir - total_dy * total_dy, 100.0))
+    tfs = _fit_font_size(lambda fs: _text_w(total_txt, fs),
+                         int(round(L["total_size"])), max_tw)
+    tw, th = _text_w(total_txt, tfs), _text_h(tfs)
+    _text(c, total_txt, cx, cy + total_dy, tfs,
+          skia.ColorSetARGB(220, 255, 255, 255),
+          align="center", valign="center", outline=black, ow=stroke)
+
+
+def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
+                        frac: float, pad: float, scale: float, pc: int):
+    L = ring_capsule_layout(s)
+    w, h = L["w"], L["h"]
+    stroke = max(1.0, float(round(scale)))
+    black = skia.ColorSetARGB(255, 0, 0, 0)
+
+    c.drawRoundRect(skia.Rect.MakeXYWH(pad, pad, w, h), h / 2, h / 2,
+                    _fill(_c(RING_CAPSULE_BG)))
+
+    cx, cy = pad + L["ring_cx"], pad + L["ring_cy"]
+    R, W = L["R"], L["W"]
+    _ring_progress(c, cx, cy, R, W, frac, pc, W)
+
+    pct_txt = f"{int(round(frac * 100))}%"
+    ir = R - W / 2
+    pfs = _fit_font_size(lambda fs: _text_w(pct_txt, fs, True),
+                         int(round(L["pct_size"])), 1.7 * ir)
+    _text(c, pct_txt, cx, cy, pfs, pc, bold=True, align="center",
+          valign="center", outline=black, ow=stroke)
+
+    num_txt, total_txt = f"{cur_km:.1f}", f"/ {total_km:.1f} km"
+    gap = 0.03 * h
+    nx = pad + L["num_x"]
+    avail = (pad + w - 0.06 * w) - nx
+    nfs = max(8, int(round(L["num_size"])))
+    tfs = max(8, int(round(L["total_size"])))
+    combined = _text_w(num_txt, nfs, True) + gap + _text_w(total_txt, tfs)
+    if 0 < avail < combined:
+        k = avail / combined
+        nfs = max(8, int(round(L["num_size"] * k)))
+        tfs = max(8, int(round(L["total_size"] * k)))
+    nw, nh = _text_w(num_txt, nfs, True), _text_h(nfs, True)
+    tw, th = _text_w(total_txt, tfs), _text_h(tfs)
+    y_top = pad + h / 2.0 - nh / 2.0
+    _text(c, num_txt, nx, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
+          bold=True, outline=black, ow=stroke)
+    _text(c, total_txt, nx + nw + gap, y_top + nh - th, tfs,
+          skia.ColorSetARGB(200, 255, 255, 255), outline=black, ow=stroke)
+
+
+def render_ring_rgba(r, size: float, idx: float, scale: float = 1.0):
+    """进度环 → (PIL RGBA 图层, 环帽外溢 pad)。"""
+    s = float(size) * max(0.05, float(scale))
+    fw, fh = ring_footprint(r.progress_ring_style, s)
+    pad = max(2.0, round(0.06 * s))
+    surf = _surface(fw + 2 * pad, fh + 2 * pad)
+    c = surf.getCanvas()
+
+    total_km = r.cum_dist[-1] / 1000.0
+    cur_km = _interp_at(r.cum_dist, idx) / 1000.0
+    frac = max(0.0, min(1.0, cur_km / total_km)) if total_km > 0 else 0.0
+
+    pc = _c(tuple(r.ring_progress_color))
+    if r.progress_ring_style == "capsule":
+        _paint_ring_capsule(c, s, cur_km, total_km, frac, pad, scale, pc)
+    else:
+        _paint_ring_circle(c, s, cur_km, total_km, frac, pad, scale, pc)
+    return _to_pil(surf), int(round(pad))
+
+
+def _interp_at(seq, idx_f: float):
+    from renderer import interp_at
+    return interp_at(seq, idx_f)
+
+
+# ═══════════════════════ 海拔剖面 ═══════════════════════
+
+def _elev_base_key(r, ss: int):
+    return (int(round(r.elev_profile_w * ss)),
+            int(round(r.elev_profile_h * ss)), ss,
+            len(r.points), round(float(r.elev_min), 3),
+            round(float(r.elev_max), 3),
+            round(float(r.cum_dist[-1]), 3) if r.cum_dist else 0.0,
+            round(float(getattr(r, "elev_stat_scale", 1.0)), 3),
+            round(float(getattr(r, "elev_axis_scale", 1.0)), 3))
+
+
+def _elev_base(r, ss: int):
+    """静态底图（卡底 + 山形渐变 + 白曲线 + 刻度），按 ss 分档缓存。"""
+    key = _elev_base_key(r, ss)
+    cache = getattr(r, "_elev_cache", None)
+    if isinstance(cache, dict):
+        ent = cache.get(ss)
+        if ent is not None and ent[0] == key:
+            return ent[1], ent[2], ent[3]
+
+    pw = max(1, int(round(r.elev_profile_w * ss)))
+    ph = max(1, int(round(r.elev_profile_h * ss)))
+    L = elev_profile_layout(pw, ph)
+    x0, x1, y0, y1 = L["x0"], L["x1"], L["y0"], L["y1"]
+    stroke = max(1.0, float(round(ss)))
+    surf = _surface(pw, ph)
+    c = surf.getCanvas()
+
+    rect = skia.Rect.MakeXYWH(0, 0, pw, ph)
+    radius = max(2.0, float(round(L["radius"])))
+    c.drawRoundRect(rect, radius, radius, _fill(_c(ELEV_BG)))
+    c.drawRoundRect(rect, radius, radius,
+                    _stroke(_c(ELEV_BORDER), stroke, skia.Paint.kRound_Cap))
+
+    for t in (0.0, 0.5, 1.0):
+        gy = y0 + (y1 - y0) * t
+        c.drawLine(x0, gy, x1, gy, _stroke(_c(ELEV_GRID), stroke))
+
+    elevs = [p[2] for p in r.points_smoothed]
+    _lo, _hi, e_lo, e_hi = elev_profile_range(elevs)
+    xs = [x0 + f * (x1 - x0) for f in r._elev_frac]
+    ys = [y1 - (e - e_lo) / (e_hi - e_lo) * (y1 - y0) for e in elevs]
+
+    area = skia.Path()
+    area.moveTo(x0, y1)
+    for px, py in zip(xs, ys):
+        area.lineTo(px, py)
+    area.lineTo(x1, y1)
+    area.close()
+    shader = skia.GradientShader.MakeLinear(
+        [skia.Point(0.0, y0), skia.Point(0.0, y1)],
+        [_c(ELEV_AREA_TOP, 168), _c(ELEV_AREA_BOTTOM, 28)], [0.0, 1.0])
+    ap = _fill(skia.ColorSetARGB(255, 255, 255, 255))   # 基色 alpha=255，见 gauge_skia
+    ap.setShader(shader)
+    c.drawPath(area, ap)
+
+    line = skia.Path()
+    line.moveTo(xs[0], ys[0])
+    for px, py in zip(xs[1:], ys[1:]):
+        line.lineTo(px, py)
+    c.drawPath(line, _stroke(_c(ELEV_LINE), max(1.0, L["line_w"])))
+
+    # 右上「最高海拔」
+    stat = f"最高 {r.elev_max:.0f} m"
+    stat_px = max(8, int(round(L["stat_size"]
+                               * getattr(r, "elev_stat_scale", 1.0))))
+    _text(c, stat, x1, L["title_y"] + 2 * L["k"], stat_px,
+          _c((255, 214, 150, 235)), align="right",
+          outline=_c((0, 0, 0, 140)), ow=stroke)
+
+    # 左侧最高/最低刻度
+    axis_px = max(8, int(round(L["axis_size"]
+                               * getattr(r, "elev_axis_scale", 1.0))))
+    for value, yy in ((r.elev_max, y0), (r.elev_min, y1)):
+        _text(c, f"{value:.0f}", x0 - 6 * L["k"], yy, axis_px,
+              _c((255, 255, 255, 190)), align="right", valign="center",
+              outline=_c((0, 0, 0, 180)), ow=stroke)
+
+    # 底部里程：起点 0 / 终点总里程
+    bottom_y = y1 + 5 * L["k"]
+    _text(c, "0", x0, bottom_y, axis_px, _c((255, 255, 255, 160)),
+          outline=_c((0, 0, 0, 160)), ow=stroke)
+    _text(c, f"{r.cum_dist[-1] / 1000.0:.1f} km", x1, bottom_y, axis_px,
+          _c((255, 255, 255, 160)), align="right",
+          outline=_c((0, 0, 0, 160)), ow=stroke)
+
+    img = surf.makeImageSnapshot()
+    if not isinstance(cache, dict):
+        r._elev_cache = cache = {}
+    cache[ss] = (key, img, xs, ys)
+    while len(cache) > 4:
+        cache.pop(next(iter(cache)))
+    return img, xs, ys
+
+
+def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
+    """海拔一览图（整条路线剖面 + 已行进度 + 当前位置标记）→ PIL RGBA。"""
+    n = len(r.points)
+    if n < 2:
+        return None
+    ss = max(1, int(round(scale)))
+    base, xs, ys = _elev_base(r, ss)
+    pw, ph = base.width(), base.height()
+    L = elev_profile_layout(pw, ph)
+    x0, x1, y0, y1 = L["x0"], L["x1"], L["y0"], L["y1"]
+    stroke = max(1.0, float(round(ss)))
+
+    idx = max(0.0, min(float(n - 1), float(idx_f)))
+    i = int(idx)
+    f = idx - i
+    if i < n - 1:
+        frac = r._elev_frac[i] + (r._elev_frac[i + 1] - r._elev_frac[i]) * f
+        e_cur = (r.points_smoothed[i][2]
+                 + (r.points_smoothed[i + 1][2] - r.points_smoothed[i][2]) * f)
+    else:
+        frac = r._elev_frac[-1]
+        e_cur = r.points_smoothed[-1][2]
+    elevs = [p[2] for p in r.points_smoothed]
+    _lo, _hi, e_lo, e_hi = elev_profile_range(elevs)
+    cur_x = x0 + frac * (x1 - x0)
+    cur_y = y1 - (e_cur - e_lo) / (e_hi - e_lo) * (y1 - y0)
+
+    surf = _surface(pw, ph)
+    c = surf.getCanvas()
+    c.drawImage(base, 0, 0)
+
+    # 已行进度面积（暖黄半透明）
+    pts = list(zip(xs[:i + 1], ys[:i + 1]))
+    if i < n - 1:
+        pts.append((cur_x, cur_y))
+    if len(pts) >= 2:
+        prog = skia.Path()
+        prog.moveTo(x0, y1)
+        for px, py in pts:
+            prog.lineTo(px, py)
+        prog.lineTo(cur_x, y1)
+        prog.close()
+        c.drawPath(prog, _fill(_c((255, 205, 80, 58))))
+
+        # 已行曲线
+        line = skia.Path()
+        line.moveTo(pts[0][0], pts[0][1])
+        for px, py in pts[1:]:
+            line.lineTo(px, py)
+        c.drawPath(line, _stroke(_c(ELEV_PROGRESS),
+                                 max(1.0, L["progress_w"])))
+
+    # 当前位置竖向虚线引导
+    step = max(3.0, 6.0 * L["k"])
+    dp = _stroke(_c((255, 255, 255, 105)), stroke, skia.Paint.kButt_Cap)
+    dp.setPathEffect(skia.DashPathEffect.Make([step, step], 0.0))
+    c.drawLine(cur_x, cur_y + L["marker_r"] * 1.4, cur_x, y1, dp)
+
+    # 当前位置圆点（白边 + 暖黄芯）
+    c.drawCircle(cur_x, cur_y, L["marker_r"] * 1.3,
+                 _fill(_c((255, 255, 255, 245))))
+    c.drawCircle(cur_x, cur_y, L["marker_r"] * 0.82, _fill(_c(ELEV_PROGRESS)))
+
+    # 左上当前海拔数值（宽度避开右上「最高」统计，高度限制在标题带）
+    etxt = f"{e_cur:.0f} m"
+    stat_w = _text_w(f"最高 {r.elev_max:.0f} m",
+                     max(8, L["stat_size"] * getattr(r, "elev_stat_scale", 1.0)))
+    max_tw = max(20.0, (x1 - stat_w - 10 * L["k"]) - L["pad_x"])
+    title_px = int(round(L["title_size"]
+                         * getattr(r, "elev_title_scale", 1.0)))
+    efs = _fit_px(etxt, title_px, max_tw, bold=True)
+    efs = min(efs, max(8, int(round(y0 - L["title_y"] - 4 * L["k"]))))
+    _text(c, etxt, L["pad_x"], L["title_y"], efs, _c(ELEV_PROGRESS),
+          bold=True, outline=_c((0, 0, 0, 200)), ow=stroke)
+
+    return _to_pil(surf)
+
+
+# ═══════════════════════ 心率卡 ═══════════════════════
+
+def _hr_card_fill(r):
+    return _c(tuple(r.hr_card_bg_color), _pct_alpha(r.hr_card_bg_alpha))
+
+
+def _hr_card_outline(r):
+    return _c(tuple(r.hr_card_border_color),
+              _pct_alpha(r.hr_card_border_alpha))
+
+
+def _hr_radius_px(r, k: float) -> float:
+    return max(0.0, float(r.hr_card_radius) * k)
+
+
+def _hr_base(r, ss: int):
+    """心率卡静态底图（卡底 + 网格/标题/区间条），按 ss/样式缓存。"""
+    pw = max(1, int(round(r.hr_card_w * ss)))
+    ph = max(1, int(round(r.hr_card_h * ss)))
+    style = getattr(r, "hr_card_style", "pulse")
+    key = (pw, ph, ss, style,
+           tuple(r.hr_card_bg_color), round(float(r.hr_card_bg_alpha), 1),
+           tuple(r.hr_card_border_color), round(float(r.hr_card_border_alpha), 1),
+           round(float(r.hr_card_radius), 1))
+    cache = getattr(r, "_hr_cache", None)
+    if cache is not None and cache[0] == key:
+        return cache[1], cache[2]
+
+    k = min(pw / 300.0, ph / 170.0)
+    surf = _surface(pw, ph)
+    c = surf.getCanvas()
+    rect = skia.Rect.MakeXYWH(0, 0, pw, ph)
+    radius = _hr_radius_px(r, k)
+    c.drawRoundRect(rect, radius, radius, _fill(_hr_card_fill(r)))
+    c.drawRoundRect(rect, radius, radius,
+                    _stroke(_hr_card_outline(r), max(1.0, float(round(k)))))
+
+    if style == "ecg":
+        x0, x1 = 14.0 * k, pw - 14.0 * k
+        L = {"w": pw, "h": ph, "k": k, "x0": x0, "x1": x1,
+             "y0": 28.0 * k, "y1": 140.0 * k, "base_y": 104.0 * k,
+             "grid": 20.0 * k}
+        stroke = max(1.0, float(round(k)))
+        grid = _stroke(_c((255, 255, 255, 11)), stroke)
+        xx = x0
+        while xx <= x1 + 0.5:
+            c.drawLine(xx, L["y0"], xx, L["y1"], grid)
+            xx += L["grid"]
+        yy = L["y0"]
+        while yy <= L["y1"] + 0.5:
+            c.drawLine(x0, yy, x1, yy, grid)
+            yy += L["grid"]
+        c.drawLine(x0, L["base_y"], x1, L["base_y"],
+                   _stroke(_c((255, 255, 255, 31)), stroke))
+        _text(c, "模拟心电 · ECG", 14.0 * k, 11.0 * k,
+              max(8, int(round(9.0 * k))), _c((147, 160, 180, 235)))
+        # 底部五段区间色条（比例 60/10/10/10/10%）
+        bx = x0
+        for color, ratio in zip(HR_ZONE_COLORS, (0.60, 0.10, 0.10, 0.10, 0.10)):
+            seg_w = (x1 - x0) * ratio
+            c.drawRect(skia.Rect.MakeXYWH(bx, 147.0 * k, seg_w, 6.0 * k),
+                       _fill(_c(color, 140)))
+            bx += seg_w
+    else:
+        L = {"w": pw, "h": ph, "k": k, "cx": 84.0 * k, "cy": 86.0 * k,
+             "r": 50.0 * k, "x1": pw - 14.0 * k}
+
+    img = surf.makeImageSnapshot()
+    r._hr_cache = (key, img, L)
+    return img, L
+
+
+def _hr_values(r, idx_f: float, hr_time):
+    """(心率, 累计心跳拍数)：浮点插值 + hr_display 覆盖。"""
+    n = len(r.points)
+    idx = max(0.0, min(float(n - 1), float(idx_f)))
+    i = int(idx)
+    f = idx - i
+    hr = r.hr_bpm[i]
+    beats = r.hr_beats[i]
+    if i < n - 1 and f > 0.0:
+        hr += (r.hr_bpm[i + 1] - hr) * f
+        beats += (r.hr_beats[i + 1] - beats) * f
+    if getattr(r, "hr_display", None) is not None:
+        hr = float(r.hr_display)
+    else:
+        ct = r.cum_time
+        t_abs = (float(hr_time) if hr_time is not None else
+                 ct[i] + ((ct[i + 1] - ct[i]) * f if i < n - 1 else 0.0))
+        hr = r.hr_display_at(t_abs)
+    return hr, beats
+
+
+def _heart_path(cx: float, cy: float, s: float) -> skia.Path:
+    """参数化心形（尖端朝下），s 为相对缩放。"""
+    path = skia.Path()
+    for deg in range(0, 360, 6):
+        t = math.radians(deg)
+        x = 16.0 * math.sin(t) ** 3
+        y = (13.0 * math.cos(t) - 5.0 * math.cos(2 * t)
+             - 2.0 * math.cos(3 * t) - math.cos(4 * t))
+        if deg == 0:
+            path.moveTo(cx + x * s, cy - y * s)
+        else:
+            path.lineTo(cx + x * s, cy - y * s)
+    path.close()
+    return path
+
+
+def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
+    """心率卡（pulse 心跳声呐 / ecg 模拟心电）→ PIL RGBA。"""
+    n = len(r.points)
+    if n < 2 or not r.hr_bpm:
+        return None
+    ss = max(1, int(round(scale)))
+    base, L = _hr_base(r, ss)
+    pw, ph = base.width(), base.height()
+    hr, beats = _hr_values(r, idx_f, hr_time)
+    zone = hr_zone_index(hr, r.hr_max)
+    zc = HR_ZONE_COLORS[zone]
+    k = L["k"]
+    stroke = max(1.0, float(round(k)))
+    black = _c((0, 0, 0, 190))
+
+    surf = _surface(pw, ph)
+    c = surf.getCanvas()
+    c.drawImage(base, 0, 0)
+
+    if getattr(r, "hr_card_style", "pulse") == "ecg":
+        x0, x1, by = L["x0"], L["x1"], L["base_y"]
+        # 1) ECG 波形：窗口 4s，相位由累计心跳拍数推导（确定性）
+        samples = 260
+        amp = 42.0 * k
+        wave = skia.Path()
+        for j in range(samples + 1):
+            fr = j / samples
+            x = x0 + (x1 - x0) * fr
+            back = (1.0 - fr) * HR_WAVE_WINDOW_S
+            u = (beats - back * hr / 60.0) % 1.0
+            y = by - amp * ecg_wave(u)
+            wave.moveTo(x, y) if j == 0 else wave.lineTo(x, y)
+        c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
+
+        # 2) 右上数值区：bpm + 区间名
+        _text(c, f"{hr:.0f}", x1, 26.0 * k, max(8, int(round(28.0 * k))),
+              _c(zc), bold=True, align="right", outline=black, ow=stroke)
+        _text(c, "bpm", x1, 56.0 * k, max(8, int(round(9.5 * k))),
+              _c((147, 160, 180, 235)), align="right")
+        _text(c, HR_ZONE_NAMES[zone], x1, 68.0 * k,
+              max(8, int(round(10.0 * k))), _c(zc), bold=True, align="right",
+              outline=_c((0, 0, 0, 160)), ow=stroke)
+
+        # 3) 区间条游标
+        cxm = x0 + (hr / max(1.0, r.hr_max)) * (x1 - x0)
+        cxm = max(x0, min(x1, cxm))
+        c.drawLine(cxm, 144.0 * k, cxm, 156.0 * k,
+                   _stroke(_c(zc), max(1.0, 2.0 * k)))
+    else:
+        cx, cy = L["cx"], L["cy"]
+        u = beats % 1.0
+        # 1) 两圈脉冲（相位错开半拍）
+        ring_scale = float(r.hr_pulse_scale) / 100.0
+        ring_w = max(1.0, float(r.hr_pulse_width) * k)
+        peak = _pct_alpha(r.hr_pulse_alpha)
+        for off in (0.0, 0.5):
+            phs = (u + off) % 1.0
+            rr = (34.0 + 24.0 * phs) * k * ring_scale
+            alpha = int(peak * (1.0 - phs))
+            if alpha > 6:
+                c.drawCircle(cx, cy, rr, _stroke(_c(zc, alpha), ring_w))
+
+        # 2) 中心心形（每拍轻微放大）
+        env = max(0.0, 1.0 - abs(u - 0.08) / 0.20)
+        heart_scale = float(r.hr_heart_scale) / 100.0
+        c.drawPath(_heart_path(cx, cy, 0.80 * k * heart_scale
+                               * (1.0 + 0.09 * env)), _fill(_c(zc)))
+
+        # 3) 「实时心率」+ 数值 + bpm
+        label_size = float(r.hr_label_size)
+        value_size = float(r.hr_value_size)
+        unit_size = float(r.hr_unit_size)
+        label_y = 54.0 * k
+        value_y = label_y + label_size * 1.2 * k
+        unit_y = value_y + value_size * 0.72 * k
+        rx = L["x1"] - 134.0 * k
+        label_col = _c(tuple(r.hr_label_color), 235)
+        _text(c, "实时心率", rx, label_y,
+              max(8, int(round(label_size * k))), label_col)
+        txt = f"{hr:.0f}"
+        tw, _ = _text(c, txt, rx, value_y, max(8, int(round(value_size * k))),
+                      _c(zc), bold=True, outline=black, ow=stroke)
+        _text(c, "bpm", rx + tw + 5.0 * k, unit_y,
+              max(8, int(round(unit_size * k))), label_col)
+
+    return _to_pil(surf)
