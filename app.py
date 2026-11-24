@@ -34,7 +34,7 @@ from PyQt5.QtWidgets import (
     QInputDialog, QScrollArea, QTabWidget,
 )
 
-from renderer import (Renderer, format_duration, format_pace,
+from renderer import (Renderer, format_duration,
                       _fetch_tile, _wgs84_to_gcj02, _lonlat_to_webmerc_px,
                       _webmerc_px_to_lonlat,
                       GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,

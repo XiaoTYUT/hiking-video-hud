@@ -106,6 +106,8 @@ def _dtext(canvas, text: str, x: float, y: float, px: float, color: int,
         x0 = x
     if valign == "center":
         base = y + (asc - desc) / 2.0
+    elif valign == "baseline":
+        base = y
     else:
         base = y + asc
     if outline is not None and ow > 0:
@@ -118,6 +120,10 @@ def _dtext(canvas, text: str, x: float, y: float, px: float, color: int,
 def _text_h(px: float, bold: bool = False) -> float:
     m = _font(px, bold).getMetrics()
     return (-m.fAscent) + m.fDescent
+
+
+def _text_asc(px: float, bold: bool = False) -> float:
+    return -_font(px, bold).getMetrics().fAscent
 
 
 # ═══════════════════════ 数据面板 ═══════════════════════
@@ -235,7 +241,8 @@ def _ring_bg(w: float, h: float, pad: float):
     key = (int(round(w)), int(round(h)), round(pad, 2), tuple(RING_CAPSULE_BG))
     img = _RING_BG_CACHE.get(key)
     if img is None:
-        surf = _surface(key[0], key[1])
+        surf = _surface(key[0] + 2 * int(round(pad)),
+                        key[1] + 2 * int(round(pad)))
         surf.getCanvas().drawRoundRect(
             skia.Rect.MakeXYWH(pad, pad, w, h), h / 2, h / 2,
             _fill(_c(RING_CAPSULE_BG)))
@@ -279,26 +286,26 @@ def _paint_ring_circle(c, s: float, cur_km: float, total_km: float,
     nfs = _fit_font_size(group_w, int(round(L["num_size"])), max_num_w)
     ufs = max(8, int(round(nfs * ratio)))
     nw, nh = _text_w(num_txt, nfs, True), _text_h(nfs, True)
-    uw, uh = _text_w(unit_txt, ufs, True), _text_h(ufs, True)
+    uw = _text_w(unit_txt, ufs, True)
     x0 = cx - (nw + uw) / 2.0
-    # 数字与单位底部对齐（与旧版一致）
+    # 数字与单位基线对齐（视觉底边一致）
     y_top = cy + num_dy - nh / 2.0
     black = skia.ColorSetARGB(255, 0, 0, 0)
-    _text(c, num_txt, x0, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
-          bold=True, outline=black, ow=stroke)
-    _text(c, unit_txt, x0 + nw, y_top + nh - uh, ufs,
-          skia.ColorSetARGB(230, 255, 255, 255), bold=True,
-          outline=black, ow=stroke)
+    _dtext(c, num_txt, x0, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
+           bold=True, outline=black, ow=stroke)
+    _dtext(c, unit_txt, x0 + nw, y_top + _text_asc(nfs, True), ufs,
+           skia.ColorSetARGB(230, 255, 255, 255), bold=True,
+           outline=black, ow=stroke, valign="baseline")
 
     total_txt = f"全程 {total_km:.1f} km"
     total_dy = L["total_dy"]
     max_tw = 2.0 * math.sqrt(max(ir * ir - total_dy * total_dy, 100.0))
     tfs = _fit_font_size(lambda fs: _text_w(total_txt, fs),
                          int(round(L["total_size"])), max_tw)
-    tw, th = _text_w(total_txt, tfs), _text_h(tfs)
-    _text(c, total_txt, cx, cy + total_dy, tfs,
-          skia.ColorSetARGB(220, 255, 255, 255),
-          align="center", valign="center", outline=black, ow=stroke)
+    th = _text_h(tfs)
+    _dtext(c, total_txt, cx, cy + total_dy - th / 2.0, tfs,
+           skia.ColorSetARGB(220, 255, 255, 255),
+           align="center", outline=black, ow=stroke)
 
 
 def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
@@ -318,8 +325,8 @@ def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
     ir = R - W / 2
     pfs = _fit_font_size(lambda fs: _text_w(pct_txt, fs, True),
                          int(round(L["pct_size"])), 1.7 * ir)
-    _text(c, pct_txt, cx, cy, pfs, pc, bold=True, align="center",
-          valign="center", outline=black, ow=stroke)
+    _dtext(c, pct_txt, cx, cy, pfs, pc, bold=True, align="center",
+           valign="center", outline=black, ow=stroke)
 
     num_txt, total_txt = f"{cur_km:.1f}", f"/ {total_km:.1f} km"
     gap = 0.03 * h
@@ -333,12 +340,13 @@ def _paint_ring_capsule(c, s: float, cur_km: float, total_km: float,
         nfs = max(8, int(round(L["num_size"] * k)))
         tfs = max(8, int(round(L["total_size"] * k)))
     nw, nh = _text_w(num_txt, nfs, True), _text_h(nfs, True)
-    tw, th = _text_w(total_txt, tfs), _text_h(tfs)
     y_top = pad + h / 2.0 - nh / 2.0
-    _text(c, num_txt, nx, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
-          bold=True, outline=black, ow=stroke)
-    _text(c, total_txt, nx + nw + gap, y_top + nh - th, tfs,
-          skia.ColorSetARGB(200, 255, 255, 255), outline=black, ow=stroke)
+    base = y_top + _text_asc(nfs, True)
+    _dtext(c, num_txt, nx, y_top, nfs, skia.ColorSetARGB(255, 255, 255, 255),
+           bold=True, outline=black, ow=stroke)
+    _dtext(c, total_txt, nx + nw + gap, base, tfs,
+           skia.ColorSetARGB(200, 255, 255, 255), outline=black, ow=stroke,
+           valign="baseline")
 
 
 def render_ring_rgba(r, size: float, idx: float, scale: float = 1.0):
@@ -540,8 +548,8 @@ def render_elev_rgba(r, idx_f: float, scale: float = 1.0):
                          * getattr(r, "elev_title_scale", 1.0)))
     efs = _fit_px(etxt, title_px, max_tw, bold=True)
     efs = min(efs, max(8, int(round(y0 - L["title_y"] - 4 * L["k"]))))
-    _text(c, etxt, L["pad_x"], L["title_y"], efs, _c(ELEV_PROGRESS),
-          bold=True, outline=_c((0, 0, 0, 200)), ow=stroke)
+    _dtext(c, etxt, L["pad_x"], L["title_y"], efs, _c(ELEV_PROGRESS),
+           bold=True, outline=_c((0, 0, 0, 200)), ow=stroke)
 
     return _to_pil(surf)
 
@@ -690,8 +698,8 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
 
         # 2) 右上数值区：bpm + 区间名
-        _text(c, f"{hr:.0f}", x1, 26.0 * k, max(8, int(round(28.0 * k))),
-              _c(zc), bold=True, align="right", outline=black, ow=stroke)
+        _dtext(c, f"{hr:.0f}", x1, 26.0 * k, max(8, int(round(28.0 * k))),
+               _c(zc), bold=True, align="right", outline=black, ow=stroke)
         _text(c, "bpm", x1, 56.0 * k, max(8, int(round(9.5 * k))),
               _c((147, 160, 180, 235)), align="right")
         _text(c, HR_ZONE_NAMES[zone], x1, 68.0 * k,
@@ -735,8 +743,8 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         _text(c, "实时心率", rx, label_y,
               max(8, int(round(label_size * k))), label_col)
         txt = f"{hr:.0f}"
-        tw, _ = _text(c, txt, rx, value_y, max(8, int(round(value_size * k))),
-                      _c(zc), bold=True, outline=black, ow=stroke)
+        tw, _ = _dtext(c, txt, rx, value_y, max(8, int(round(value_size * k))),
+                       _c(zc), bold=True, outline=black, ow=stroke)
         _text(c, "bpm", rx + tw + 5.0 * k, unit_y,
               max(8, int(round(unit_size * k))), label_col)
 
