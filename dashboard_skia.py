@@ -25,7 +25,7 @@ from renderer import (
     ring_footprint, ring_circle_layout, ring_capsule_layout,
     elev_profile_layout, elev_profile_range,
     HR_ZONE_COLORS, HR_ZONE_NAMES, HR_WAVE_WINDOW_S,
-    ecg_wave, hr_zone_index,
+    ecg_wave, hr_zone_index, hr_ramp_color, hr_intensity,
     format_pace, format_duration,
     _fit_font_size, _pct_alpha,
 )
@@ -715,6 +715,17 @@ def _hr_values(r, idx_f: float, hr_time):
     return hr, beats
 
 
+def _beat_env(u: float) -> float:
+    """一拍内的双峰包络（主搏 + 次搏），u 为心跳相位 0..1，峰值约 1。"""
+    u = float(u) % 1.0
+
+    def bump(center: float, width: float) -> float:
+        d = (u - center) / width
+        return math.exp(-d * d)
+
+    return min(1.0, bump(0.06, 0.05) + 0.55 * bump(0.23, 0.06))
+
+
 def _heart_path(cx: float, cy: float, s: float) -> skia.Path:
     """参数化心形（尖端朝下），s 为相对缩放。"""
     path = skia.Path()
@@ -815,12 +826,15 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
                  max(vy + vh, uy + uh)),
     }
 
+    # 心跳：一拍内双峰包络，幅度随心率强度增大（高强度时跳动更夸张）
     u = beats % 1.0
-    env = max(0.0, 1.0 - abs(u - 0.08) / 0.20)
+    env = _beat_env(u)
+    inten = hr_intensity(hr, r.hr_max)
+    amp = 0.060 + 0.120 * inten
     cx = (84.0 + float(r.hr_heart_dx)) * k
-    cy = (86.0 + float(r.hr_heart_dy)) * k
+    cy = (86.0 + float(r.hr_heart_dy) - 2.0 * env * inten) * k
     hs = (0.80 * k * float(r.hr_heart_scale) / 100.0
-          * (1.0 + 0.09 * env))
+          * (1.0 + amp * env))
     bounds = _heart_path(cx, cy, hs).getBounds()
     parts["heart"] = {
         "cx": cx, "cy": cy, "scale": hs,
@@ -950,7 +964,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
     pw, ph = base.width(), base.height()
     hr, beats = _hr_values(r, idx_f, hr_time)
     zone = hr_zone_index(hr, r.hr_max)
-    zc = HR_ZONE_COLORS[zone]
+    zc = hr_ramp_color(hr, r.hr_max)   # 心率越高越偏红，颜色连续过渡
     k, parts = hr_element_layout(r, hr, beats, ss)
     stroke = max(1.0, float(round(k)))
     black = _c((0, 0, 0, 190))
@@ -999,18 +1013,21 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         value = parts["value"]
         cx, cy = heart["cx"], heart["cy"]
         u = beats % 1.0
-        # 1) 两圈脉冲（相位错开半拍，跟随心形位置）
+        inten = hr_intensity(hr, r.hr_max)
+        # 1) 声呐脉冲：两圈错开半拍，心率越高扩散越远、越亮、线越粗
         ring_scale = float(r.hr_pulse_scale) / 100.0
-        ring_w = max(1.0, float(r.hr_pulse_width) * k)
-        peak = _pct_alpha(r.hr_pulse_alpha)
+        ring_w = max(1.0, float(r.hr_pulse_width) * k * (0.85 + 0.45 * inten))
+        peak = min(255.0, _pct_alpha(r.hr_pulse_alpha) * (0.65 + 0.65 * inten))
+        travel = 18.0 + 26.0 * inten
         for off in (0.0, 0.5):
             phs = (u + off) % 1.0
-            rr = (34.0 + 24.0 * phs) * k * ring_scale
-            alpha = int(peak * (1.0 - phs))
+            ease = 1.0 - (1.0 - phs) ** 2
+            rr = (32.0 + travel * ease) * k * ring_scale
+            alpha = int(peak * (1.0 - phs) ** 1.4)
             if alpha > 6:
                 c.drawCircle(cx, cy, rr, _stroke(_c(zc, alpha), ring_w))
 
-        # 2) 中心心形（每拍轻微放大）
+        # 2) 中心心形（每拍放大-回落，幅度与上浮量随心率强度增大）
         c.drawPath(_heart_path(cx, cy, heart["scale"]), _fill(_c(zc)))
 
         # 3) 可独立布局的「实时心率」+ 数值 + bpm

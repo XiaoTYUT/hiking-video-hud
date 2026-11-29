@@ -505,6 +505,35 @@ def hr_zone_index(hr: float, hr_max: float) -> int:
     return 4
 
 
+# 心率配色渐变节点（占 HRmax 比例 → RGB）：蓝 → 青绿 → 黄 → 橙 → 红，
+# 节点取各区间中点，区间之间线性插值，读数变化时颜色平缓过渡而不跳变。
+HR_RAMP_STOPS = ((0.55, (76, 141, 255)), (0.65, (53, 196, 107)),
+                 (0.75, (255, 201, 60)), (0.85, (255, 138, 43)),
+                 (0.95, (255, 71, 87)))
+
+
+def hr_ramp_color(hr: float, hr_max: float) -> tuple:
+    """按心率占 HRmax 比例在渐变色带上取色（低心率偏蓝，高心率偏红）。"""
+    ratio = float(hr) / float(hr_max) if hr_max > 0 else 0.0
+    if ratio <= HR_RAMP_STOPS[0][0]:
+        return tuple(HR_RAMP_STOPS[0][1])
+    if ratio >= HR_RAMP_STOPS[-1][0]:
+        return tuple(HR_RAMP_STOPS[-1][1])
+    for (p0, c0), (p1, c1) in zip(HR_RAMP_STOPS, HR_RAMP_STOPS[1:]):
+        if ratio <= p1:
+            f = (ratio - p0) / max(1e-6, p1 - p0)
+            return tuple(int(round(a + (b - a) * f))
+                         for a, b in zip(c0, c1))
+    return tuple(HR_RAMP_STOPS[-1][1])
+
+
+def hr_intensity(hr: float, hr_max: float) -> float:
+    """心率强度 0..1：50% HRmax 以下为 0，95% 及以上为 1，用于驱动心跳动效。"""
+    if hr_max <= 0:
+        return 0.0
+    return max(0.0, min(1.0, (float(hr) / float(hr_max) - 0.50) / 0.45))
+
+
 def _ecg_g(u: float, c: float, w: float, a: float) -> float:
     t = (u - c) / w
     return a * math.exp(-t * t)
