@@ -527,13 +527,6 @@ def hr_ramp_color(hr: float, hr_max: float) -> tuple:
     return tuple(HR_RAMP_STOPS[-1][1])
 
 
-def hr_intensity(hr: float, hr_max: float) -> float:
-    """心率强度 0..1：50% HRmax 以下为 0，95% 及以上为 1，用于驱动心跳动效。"""
-    if hr_max <= 0:
-        return 0.0
-    return max(0.0, min(1.0, (float(hr) / float(hr_max) - 0.50) / 0.45))
-
-
 def _ecg_g(u: float, c: float, w: float, a: float) -> float:
     t = (u - c) / w
     return a * math.exp(-t * t)
@@ -961,7 +954,8 @@ class Renderer:
         self.proj_margin = 80
         self.render_scale = 1      # 输出倍率：1=原始尺寸；>1 超采样（像素数×N²，文字/线条更清晰）
         self._ss = 1               # 当前渲染的实时超采样因子（仅渲染期间由 render_video 设置）
-        self._hr_beat_scale = 1.0  # 心跳动画相位缩放（仅渲染期间由 render_video 设置，防低帧率混叠）
+        self._hr_beat_hz = 1.2     # 心跳动画固定节拍频率（次/播放秒）
+        self._hr_compress = 1.0    # 时间压缩比（轨迹秒/播放秒），渲染前由 render_video 设置
 
         points, meta = parse_kml(kml_path)
         self.points = points
@@ -2302,32 +2296,25 @@ class Renderer:
         max_duration_s: 预览模式上限（秒）。>0 时只渲染前 N 秒，用于快速出预览片。
         """
         saved = self._apply_render_scale(render_scale)
-        saved_beat = self._hr_beat_scale
-        self._hr_beat_scale = self._visual_beat_scale(fps, duration_s)
+        saved_beat = (self._hr_beat_hz, self._hr_compress)
+        self._hr_beat_hz = min(1.2, max(0.35, 0.28 * float(fps)))
+        self._hr_compress = self._time_compress_ratio(duration_s)
         try:
             return self._render_video_inner(out_path, fps, duration_s,
                                             progress_cb, workers,
                                             max_duration_s)
         finally:
-            self._hr_beat_scale = saved_beat
+            self._hr_beat_hz, self._hr_compress = saved_beat
             self._restore_render_scale(saved)
 
-    def _visual_beat_scale(self, fps: int, duration_s: int) -> float:
-        """心跳动画的视觉节拍缩放系数（防止低帧率 + 时间压缩产生混叠）。
-
-        成片 1 秒对应轨迹几十秒（默认 10 倍压缩），高心率真实拍数可达 ~25 拍/秒，
-        10fps 采样下会「折叠」成低频假象，出现越高心率反而跳得越慢。
-        这里把动画节拍封顶到帧率能表现的上限（约 0.28×fps，奈奎斯特留余量），
-        低于上限的场景保持 1:1 真实节奏。
-        """
+    def _time_compress_ratio(self, duration_s: int) -> float:
+        """时间压缩比 = 轨迹秒 / 播放秒（成片 1 秒对应多少秒运动）。"""
         segs = self.segments if self.segments else None
         dur_total = float(sum(segs[1])) if segs else float(max(1, int(duration_s)))
         span = float(getattr(self, "when_span_s", 0.0) or 0.0)
-        if dur_total <= 0 or span <= 0 or not self.hr_max:
+        if dur_total <= 0 or span <= 0:
             return 1.0
-        max_rate = float(self.hr_max) / 60.0 * (span / dur_total)  # 最高心率时的拍数/播放秒
-        cap = min(3.0, max(0.5, float(fps) * 0.28))
-        return min(1.0, cap / max_rate) if max_rate > 1e-6 else 1.0
+        return span / dur_total
 
     def _render_video_inner(self, out_path: Path, fps: int, duration_s: int,
                             progress_cb=None, workers: int = 0,

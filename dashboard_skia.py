@@ -25,7 +25,7 @@ from renderer import (
     ring_footprint, ring_circle_layout, ring_capsule_layout,
     elev_profile_layout, elev_profile_range,
     HR_ZONE_COLORS, HR_ZONE_NAMES, HR_WAVE_WINDOW_S,
-    ecg_wave, hr_zone_index, hr_ramp_color, hr_intensity,
+    ecg_wave, hr_zone_index, hr_ramp_color,
     format_pace, format_duration,
     _fit_font_size, _pct_alpha,
 )
@@ -715,10 +715,21 @@ def _hr_values(r, idx_f: float, hr_time):
     return hr, beats
 
 
-def _beat_phase(r, beats: float, offset: float = 0.0) -> float:
-    """心跳相位（0..1）：渲染期间按 _hr_beat_scale 缩放，低帧率下不产生混叠。"""
-    s = float(getattr(r, "_hr_beat_scale", 1.0))
-    return ((float(beats) - float(offset)) * s) % 1.0
+def _beat_phase(r, beats: float, hr: float, hr_time=None,
+                offset_s: float = 0.0) -> float:
+    """心跳相位（0..1）：按固定节拍前进，与心率高低无关。
+
+    渲染时用运动时间 ÷ 时间压缩比得到「播放秒」，乘以固定节拍频率；
+    拿不到运动时间（GUI 静态预览）时退回累计拍数换算，保证单调递增。
+    offset_s 为相位回退的播放秒数（ECG 波形左侧历史）。
+    """
+    hz = float(getattr(r, "_hr_beat_hz", 1.2))
+    comp = float(getattr(r, "_hr_compress", 1.0)) or 1.0
+    if hr_time is not None:
+        play_s = float(hr_time) / comp
+    else:
+        play_s = float(beats) / max(1e-6, float(hr) / 60.0 * comp)
+    return ((play_s - float(offset_s)) * hz) % 1.0
 
 
 def _beat_env(u: float) -> float:
@@ -832,15 +843,13 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
                  max(vy + vh, uy + uh)),
     }
 
-    # 心跳：一拍内双峰包络，幅度随心率强度增大（高强度时跳动更夸张）
-    u = _beat_phase(r, beats)
+    # 心跳：固定节拍、固定幅度（不随心率/速度变化）
+    u = _beat_phase(r, beats, hr)
     env = _beat_env(u)
-    inten = hr_intensity(hr, r.hr_max)
-    amp = 0.060 + 0.120 * inten
     cx = (84.0 + float(r.hr_heart_dx)) * k
-    cy = (86.0 + float(r.hr_heart_dy) - 2.0 * env * inten) * k
+    cy = (86.0 + float(r.hr_heart_dy) - 1.5 * env) * k
     hs = (0.80 * k * float(r.hr_heart_scale) / 100.0
-          * (1.0 + amp * env))
+          * (1.0 + 0.09 * env))
     bounds = _heart_path(cx, cy, hs).getBounds()
     parts["heart"] = {
         "cx": cx, "cy": cy, "scale": hs,
@@ -989,7 +998,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
             fr = j / samples
             x = x0 + (x1 - x0) * fr
             back = (1.0 - fr) * HR_WAVE_WINDOW_S
-            u = _beat_phase(r, beats, back * hr / 60.0)
+            u = _beat_phase(r, beats, hr, hr_time, back)
             y = by - amp * ecg_wave(u)
             wave.moveTo(x, y) if j == 0 else wave.lineTo(x, y)
         c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
@@ -1018,22 +1027,20 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         label = parts["label"]
         value = parts["value"]
         cx, cy = heart["cx"], heart["cy"]
-        u = _beat_phase(r, beats)
-        inten = hr_intensity(hr, r.hr_max)
-        # 1) 声呐脉冲：两圈错开半拍，心率越高扩散越远、越亮、线越粗
+        u = _beat_phase(r, beats, hr, hr_time)
+        # 1) 声呐脉冲：两圈错开半拍，节奏与扩散幅度固定
         ring_scale = float(r.hr_pulse_scale) / 100.0
-        ring_w = max(1.0, float(r.hr_pulse_width) * k * (0.85 + 0.45 * inten))
-        peak = min(255.0, _pct_alpha(r.hr_pulse_alpha) * (0.65 + 0.65 * inten))
-        travel = 18.0 + 26.0 * inten
+        ring_w = max(1.0, float(r.hr_pulse_width) * k)
+        peak = _pct_alpha(r.hr_pulse_alpha)
         for off in (0.0, 0.5):
             phs = (u + off) % 1.0
             ease = 1.0 - (1.0 - phs) ** 2
-            rr = (32.0 + travel * ease) * k * ring_scale
+            rr = (32.0 + 44.0 * ease) * k * ring_scale
             alpha = int(peak * (1.0 - phs) ** 1.4)
             if alpha > 6:
                 c.drawCircle(cx, cy, rr, _stroke(_c(zc, alpha), ring_w))
 
-        # 2) 中心心形（每拍放大-回落，幅度与上浮量随心率强度增大）
+        # 2) 中心心形（固定幅度跳动）
         c.drawPath(_heart_path(cx, cy, heart["scale"]), _fill(_c(zc)))
 
         # 3) 可独立布局的「实时心率」+ 数值 + bpm
