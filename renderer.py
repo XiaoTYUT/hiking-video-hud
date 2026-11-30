@@ -945,6 +945,30 @@ def _donkey_marker(height: int):
 
 # ─────────────────────── Renderer ───────────────────────
 
+# 关键节点标签方向：每个节点可单独指定标签画在圆点左侧还是右侧。
+NODE_SIDE_LEFT = "left"
+NODE_SIDE_RIGHT = "right"
+
+
+def node_side(node) -> str:
+    """节点标签方向（"left" / "right"）：兼容旧的三元组（默认靠右）。"""
+    if len(node) >= 4 and str(node[3]).strip().lower() in ("left", "l", "左"):
+        return NODE_SIDE_LEFT
+    return NODE_SIDE_RIGHT
+
+
+def normalize_key_nodes(nodes) -> list:
+    """统一成 (名称, 经度, 纬度, 方向) 四元组，跳过解析失败的条目。"""
+    out = []
+    for n in nodes or []:
+        try:
+            name, lon, lat = str(n[0]), float(n[1]), float(n[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        out.append((name, lon, lat, node_side(n)))
+    return out
+
+
 class Renderer:
     """持有所有轨迹数据 + 用户编辑过的布局，负责输出单帧和整个视频。"""
 
@@ -1018,7 +1042,7 @@ class Renderer:
                                for lon, lat, _, _ in points]
 
         # 关键节点：用户通过 GUI 填入的 (名称, 经度, 纬度)
-        self.key_nodes: List[Tuple[str, float, float]] = []
+        self.key_nodes: List[Tuple[str, float, float, str]] = []
 
         # 用户可编辑状态（默认值）
         self.trajectory_offset = (0.0, 0.0)   # 画布坐标的平移
@@ -1388,15 +1412,16 @@ class Renderer:
             out.append((nx, ny))
         return out
 
-    def get_node_projected(self) -> List[Tuple[str, float, float]]:
-        """关键节点（名称 + 画布坐标，已含用户轨迹变换）。"""
+    def get_node_projected(self) -> List[Tuple[str, float, float, str]]:
+        """关键节点（名称 + 画布坐标 + 标签方向，已含用户轨迹变换）。"""
         cx, cy = self.trajectory_center
         out = []
-        for name, lon, lat in self.key_nodes:
+        for node in self.key_nodes:
+            name, lon, lat = node[0], node[1], node[2]
             x, y = self._project(lon, lat)
             nx = cx + (x - cx) * self.trajectory_scale + self.trajectory_offset[0]
             ny = cy + (y - cy) * self.trajectory_scale + self.trajectory_offset[1]
-            out.append((name, nx, ny))
+            out.append((name, nx, ny, node_side(node)))
         return out
 
     def get_bounds(self) -> Tuple[float, float, float, float]:
@@ -1416,7 +1441,8 @@ class Renderer:
 
     # ── 渲染单帧 ──
 
-    def render_frame(self, idx: int, hr_time: float | None = None) -> Image.Image:
+    def render_frame(self, idx: int, hr_time: float | None = None,
+                     beat_time: float | None = None) -> Image.Image:
         """渲染第 idx 个轨迹点对应的帧。
 
         idx 由 _build_frame_plan 预计算（浮点，用于地图中心平滑）：
@@ -1462,7 +1488,7 @@ class Renderer:
 
         # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
         if getattr(self, "show_heart_card", False):
-            self._draw_heart_card(img, idx_f, hr_time)
+            self._draw_heart_card(img, idx_f, hr_time, beat_time)
 
         return img
 
@@ -1508,15 +1534,20 @@ class Renderer:
             node_font = load_font(max(9, int(round(self.node_font_size * ts * ss))))
             node_rgb = self.node_color + (255,)
             text_a = _pct_alpha(self.node_text_alpha_pct)
-            for name, nx, ny in self.get_node_projected():
+            for name, nx, ny, side in self.get_node_projected():
                 d.ellipse([nx - node_r, ny - node_r, nx + node_r, ny + node_r],
                           outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
                           fill=node_rgb)
                 # 标签：半透明黑底条(胶囊) + 白字，任何背景下高对比
-                tx = nx + (self.node_radius + 4) * ts * ss   # 标签让开圆点
+                # 方向按节点设置：靠右时文字从圆点右侧起排，靠左时整体贴到圆点左侧
                 ty = ny - 22 * ts * ss
                 tb = d.textbbox((0, 0), name, font=node_font)
                 pad_x, pad_y = 6 * ts * ss, 4 * ts * ss
+                if side == NODE_SIDE_LEFT:
+                    x1 = nx - (self.node_radius + 4) * ts * ss   # 标签右边缘让开圆点
+                    tx = x1 - (tb[2] - tb[0]) - pad_x
+                else:
+                    tx = nx + (self.node_radius + 4) * ts * ss
                 x0, y0 = tx + tb[0] - pad_x, ty + tb[1] - pad_y
                 x1, y1 = tx + tb[2] + pad_x, ty + tb[3] + pad_y
                 bar_h = y1 - y0
@@ -1735,14 +1766,15 @@ class Renderer:
     # ── 模拟心电卡 ──
 
     def _draw_heart_card(self, img: Image.Image, idx_f: float,
-                         hr_time: float | None = None) -> None:
+                         hr_time: float | None = None,
+                         beat_time: float | None = None) -> None:
         """心率卡：Skia 离屏渲染后与整帧 alpha 合成（pulse 声呐 / ecg 心电）。"""
         if len(self.points) < 2 or not getattr(self, "hr_bpm", None):
             return
         from dashboard_skia import render_heart_rgba
 
         ss = int(getattr(self, "_ss", 1) or 1)
-        layer = render_heart_rgba(self, idx_f, hr_time, ss)
+        layer = render_heart_rgba(self, idx_f, hr_time, ss, beat_time=beat_time)
         if layer is not None:
             self._blit_clipped(img, layer, self.hr_card_pos, ss)
 
@@ -2344,6 +2376,8 @@ class Renderer:
             hr_times = [interp_at(self.cum_time,
                                   idx_list[min(total_frames - 1, (f // fps) * fps)])
                         for f in range(total_frames)]
+        # 心跳动画用平滑播放秒（逐帧递增），与冻结的心率读数解耦，避免每秒卡住再跳变
+        beat_times = [f / float(max(1, fps)) for f in range(total_frames)]
         # 坡度仪：按本次渲染帧密度重建平滑序列（保证逐帧角度渐变，随后 pickle 到子进程）
         if self.show_slope_gauge:
             self.prepare_gauge_smoothing(total_frames)
@@ -2361,7 +2395,8 @@ class Renderer:
             if workers == 1 or total_frames <= 64:
                 for f in range(total_frames):
                     frame = self.render_frame(
-                        idx_list[f], hr_time=hr_times[f] if hr_times else None)
+                        idx_list[f], hr_time=hr_times[f] if hr_times else None,
+                        beat_time=beat_times[f])
                     # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
                     frame.save(frames_dir / f"frame_{f:05d}.png", compress_level=1)
                     if progress_cb is not None:
@@ -2369,7 +2404,7 @@ class Renderer:
             else:
                 self._render_frames_parallel(
                     idx_list, frames_dir, total_frames, workers, progress_cb,
-                    hr_times=hr_times)
+                    hr_times=hr_times, beat_times=beat_times)
 
             cmd = [
                 _ffmpeg_exe(), "-y",
@@ -2389,7 +2424,8 @@ class Renderer:
 
     def _render_frames_parallel(self, idx_list, frames_dir: Path,
                                 total_frames: int, workers: int,
-                                progress_cb=None, hr_times=None):
+                                progress_cb=None, hr_times=None,
+                                beat_times=None):
         """多进程并行渲染帧。子进程通过 pickle 快照重建 Renderer（无 GIL 争抢）。
 
         帧先落盘 PNG、再统一由 ffmpeg 封装：两条流水线可互相重叠
@@ -2402,7 +2438,8 @@ class Renderer:
         try:
             pool = ctx.Pool(workers, initializer=_worker_init,
                             initargs=(self, frames_dir))
-            tasks = [(f, idx_list[f], hr_times[f] if hr_times else None)
+            tasks = [(f, idx_list[f], hr_times[f] if hr_times else None,
+                      beat_times[f] if beat_times else None)
                      for f in range(total_frames)]
             done = 0
             for _ in pool.imap(_worker_render_one, tasks, chunksize=4):
@@ -2429,8 +2466,9 @@ def _worker_init(renderer: Renderer, frames_dir: Path):
 
 
 def _worker_render_one(task) -> int:
-    f, idx, hr_time = task
-    frame = _WORKER_RENDERER.render_frame(idx, hr_time=hr_time)
+    f, idx, hr_time, beat_time = task
+    frame = _WORKER_RENDERER.render_frame(idx, hr_time=hr_time,
+                                          beat_time=beat_time)
     # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
     frame.save(_WORKER_FRAMES_DIR / f"frame_{f:05d}.png", compress_level=1)
     return f

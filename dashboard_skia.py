@@ -716,19 +716,22 @@ def _hr_values(r, idx_f: float, hr_time):
 
 
 def _beat_phase(r, beats: float, hr: float, hr_time=None,
-                offset_s: float = 0.0) -> float:
-    """心跳相位（0..1）：按固定节拍前进，与心率高低无关。
+                offset_s: float = 0.0, beat_time=None) -> float:
+    """心跳相位（0..1）：按固定节拍匀速前进，与心率/速度无关。
 
-    渲染时用运动时间 ÷ 时间压缩比得到「播放秒」，乘以固定节拍频率；
-    拿不到运动时间（GUI 静态预览）时退回累计拍数换算，保证单调递增。
-    offset_s 为相位回退的播放秒数（ECG 波形左侧历史）。
+    beat_time 为平滑的「播放秒」（逐帧递增），优先使用，保证声呐扩散与
+    心形搏动每帧匀速推进、不会卡住再跳变；拿不到时退回运动时间/累计拍数
+    换算（GUI 静态预览）。offset_s 为相位回退的播放秒数（ECG 左侧历史）。
     """
     hz = float(getattr(r, "_hr_beat_hz", 1.2))
-    comp = float(getattr(r, "_hr_compress", 1.0)) or 1.0
-    if hr_time is not None:
-        play_s = float(hr_time) / comp
+    if beat_time is not None:
+        play_s = float(beat_time)
     else:
-        play_s = float(beats) / max(1e-6, float(hr) / 60.0 * comp)
+        comp = float(getattr(r, "_hr_compress", 1.0)) or 1.0
+        if hr_time is not None:
+            play_s = float(hr_time) / comp
+        else:
+            play_s = float(beats) / max(1e-6, float(hr) / 60.0 * comp)
     return ((play_s - float(offset_s)) * hz) % 1.0
 
 
@@ -767,7 +770,8 @@ HR_ELEMENT_SIZE = {
 }
 
 
-def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
+def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0,
+                      beat_time=None):
     """心率卡子元素的绘制参数与包围盒（输出像素坐标）。
 
     视频绘制和 GUI 命中测试共用这里；偏移以 300×170 基准 px 保存，
@@ -844,12 +848,12 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
     }
 
     # 心跳：固定节拍、固定幅度（不随心率/速度变化）
-    u = _beat_phase(r, beats, hr)
+    u = _beat_phase(r, beats, hr, beat_time=beat_time)
     env = _beat_env(u)
     cx = (84.0 + float(r.hr_heart_dx)) * k
-    cy = (86.0 + float(r.hr_heart_dy) - 2.6 * env) * k
+    cy = (86.0 + float(r.hr_heart_dy) - 1.8 * env) * k
     hs = (0.80 * k * float(r.hr_heart_scale) / 100.0
-          * (1.0 + 0.16 * env))
+          * (1.0 + 0.11 * env))
     bounds = _heart_path(cx, cy, hs).getBounds()
     parts["heart"] = {
         "cx": cx, "cy": cy, "scale": hs,
@@ -969,7 +973,8 @@ def hr_scale_element(r, part: str, factor: float) -> None:
             300.0, float(r.hr_pulse_scale) * factor))
 
 
-def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
+def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0,
+                      beat_time=None):
     """心率卡（pulse 心跳声呐 / ecg 模拟心电）→ PIL RGBA。"""
     n = len(r.points)
     if n < 2 or not r.hr_bpm:
@@ -980,7 +985,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
     hr, beats = _hr_values(r, idx_f, hr_time)
     zone = hr_zone_index(hr, r.hr_max)
     zc = hr_ramp_color(hr, r.hr_max)   # 心率越高越偏红，颜色连续过渡
-    k, parts = hr_element_layout(r, hr, beats, ss)
+    k, parts = hr_element_layout(r, hr, beats, ss, beat_time=beat_time)
     stroke = max(1.0, float(round(k)))
     black = _c((0, 0, 0, 190))
 
@@ -998,7 +1003,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
             fr = j / samples
             x = x0 + (x1 - x0) * fr
             back = (1.0 - fr) * HR_WAVE_WINDOW_S
-            u = _beat_phase(r, beats, hr, hr_time, back)
+            u = _beat_phase(r, beats, hr, hr_time, back, beat_time=beat_time)
             y = by - amp * ecg_wave(u)
             wave.moveTo(x, y) if j == 0 else wave.lineTo(x, y)
         c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
@@ -1027,15 +1032,14 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         label = parts["label"]
         value = parts["value"]
         cx, cy = heart["cx"], heart["cy"]
-        u = _beat_phase(r, beats, hr, hr_time)
-        # 1) 声呐脉冲：两圈错开半拍，节奏与扩散幅度固定
+        u = _beat_phase(r, beats, hr, hr_time, beat_time=beat_time)
+        # 1) 声呐脉冲：两圈错开半拍，匀速向外扩散（速度恒定，不随心率变化）
         ring_scale = float(r.hr_pulse_scale) / 100.0
         ring_w = max(1.0, float(r.hr_pulse_width) * k)
         peak = _pct_alpha(r.hr_pulse_alpha)
         for off in (0.0, 0.5):
             phs = (u + off) % 1.0
-            ease = 1.0 - (1.0 - phs) ** 2
-            rr = (32.0 + 44.0 * ease) * k * ring_scale
+            rr = (32.0 + 44.0 * phs) * k * ring_scale
             alpha = int(peak * (1.0 - phs) ** 1.4)
             if alpha > 6:
                 c.drawCircle(cx, cy, rr, _stroke(_c(zc, alpha), ring_w))

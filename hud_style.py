@@ -16,6 +16,8 @@ import json
 import os
 from pathlib import Path
 
+from renderer import normalize_key_nodes
+
 PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里程",
                      "当前配速", "运动耗时", "总耗时"]
 
@@ -209,8 +211,7 @@ def apply_style(r, cfg: dict, overlay: bool = False,
             r.trajectory_scale = cfg["trajectory"].get("scale", r.trajectory_scale)
 
     if key_nodes and "key_nodes" in cfg:
-        r.key_nodes = [(str(n[0]), float(n[1]), float(n[2]))
-                       for n in (cfg["key_nodes"] or [])]
+        r.key_nodes = normalize_key_nodes(cfg["key_nodes"])
 
     if not overlay:
         # 叠加层默认不画地图；工程/样式里显式开启时遵从（短视频仪表盘也能带地图）
@@ -228,8 +229,7 @@ def capture_style(r) -> dict:
             continue
         out[key] = list(val) if isinstance(val, tuple) else val
     # 关键节点属于轨迹配置，但只对同一份 KML 有意义，配 key_nodes_kml 标记
-    out["key_nodes"] = [[str(n[0]), float(n[1]), float(n[2])]
-                        for n in (getattr(r, "key_nodes", None) or [])]
+    out["key_nodes"] = _nodes_list(getattr(r, "key_nodes", None))
     return out
 
 
@@ -274,7 +274,14 @@ def merge_style(data: dict) -> None:
 
 
 def _nodes_list(nodes) -> list:
-    return [[str(n[0]), float(n[1]), float(n[2])] for n in (nodes or [])]
+    """节点 → JSON 友好结构；带方向时保留第 4 位（兼容旧的三元组）。"""
+    out = []
+    for n in (nodes or []):
+        row = [str(n[0]), float(n[1]), float(n[2])]
+        if len(n) >= 4:
+            row.append(str(n[3]))
+        out.append(row)
+    return out
 
 
 def key_nodes_for(kml_path, data: dict | None = None) -> list | None:

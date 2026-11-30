@@ -3254,7 +3254,9 @@ class MainWindow(QMainWindow):
         f = QFont("Microsoft YaHei")
         f.setPixelSize(self.renderer.node_font_size)   # 常规字重（与视频端 msyh 一致，WYSIWYG）
         fm = QFontMetrics(f)
-        for name, lon, lat in self.renderer.key_nodes:
+        for node in self.renderer.key_nodes:
+            name, lon, lat = node[0], node[1], node[2]
+            side = node_side(node)
             x, y = self.renderer._project(lon, lat)
             dot = QGraphicsEllipseItem(x - node_r, y - node_r,
                                        2 * node_r, 2 * node_r, self.trajectory_item)
@@ -3264,7 +3266,11 @@ class MainWindow(QMainWindow):
             dot.setFlag(QGraphicsItem.ItemIsSelectable, False)
             # 标签：半透明黑底条(胶囊) + 白字（与视频端一致，任何背景高对比）
             adv = fm.horizontalAdvance(name)
-            bar = QRectF(x + node_r + 4 - 6, y - 22 - 4, adv + 12, fm.height() + 8)
+            if side == NODE_SIDE_LEFT:
+                bar_left = x - node_r - 4 - 6 - adv      # 标签右边缘让开圆点
+            else:
+                bar_left = x + node_r + 4 - 6
+            bar = QRectF(bar_left, y - 22 - 4, adv + 12, fm.height() + 8)
             bp = QPainterPath()
             bp.addRoundedRect(bar, bar.height() / 2, bar.height() / 2)
             bg = QGraphicsPathItem(bp, self.trajectory_item)
@@ -3280,9 +3286,13 @@ class MainWindow(QMainWindow):
             label.setFont(f)
             label.setPen(QPen(Qt.NoPen))
             label.setBrush(QBrush(QColor(255, 255, 255, max(0, min(255, alpha)))))
-            # 对齐视频端左上角锚点 (x+半径+4, y-22)
+            # 对齐视频端文字左上角锚点（靠右：圆点右侧起排；靠左：右对齐到圆点左侧）
             lb = label.boundingRect()
-            label.setPos(x + node_r + 4 - lb.left(), y - 22 - lb.top())
+            if side == NODE_SIDE_LEFT:
+                tx = x - node_r - 4 - adv
+            else:
+                tx = x + node_r + 4
+            label.setPos(tx - lb.left(), y - 22 - lb.top())
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
             self._node_items.extend([dot, bg, label])

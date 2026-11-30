@@ -308,7 +308,7 @@ class DashboardHud:
             r._draw_elev_profile(img, d, idx_f)
         if getattr(r, "show_heart_card", False):
             r.hr_display = self._hr_display(t_since_begin, idx_f)
-            r._draw_heart_card(img, idx_f)
+            r._draw_heart_card(img, idx_f, beat_time=t)
             r.hr_display = None
         return img
 
