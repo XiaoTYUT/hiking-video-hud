@@ -1417,6 +1417,9 @@ class _RenderCancelled(Exception):
     """用户主动终止渲染。"""
 
 
+_PREVIEW_MAX_S = 60      # 预览模式最长输出时长（秒）
+
+
 class RenderWorker(QThread):
     progress = pyqtSignal(int, int)
     finished_ok = pyqtSignal(str)
@@ -1424,13 +1427,14 @@ class RenderWorker(QThread):
     cancelled = pyqtSignal()
 
     def __init__(self, renderer: Renderer, out_path: Path, fps: int, duration_s: int,
-                 render_scale: int = 1):
+                 render_scale: int = 1, max_duration_s: int = 0):
         super().__init__()
         self.renderer = renderer
         self.out_path = out_path
         self.fps = fps
         self.duration_s = duration_s
         self.render_scale = max(1, int(render_scale or 1))
+        self.max_duration_s = max(0, int(max_duration_s or 0))
         self._cancel = False            # 终止标志：progress_cb 检测后抛 _RenderCancelled
 
     def cancel(self):
@@ -1447,6 +1451,7 @@ class RenderWorker(QThread):
                 self.out_path, self.fps, self.duration_s,
                 progress_cb=_cb,
                 render_scale=self.render_scale,
+                max_duration_s=self.max_duration_s,
             )
             self.finished_ok.emit(str(self.out_path))
         except _RenderCancelled:
@@ -2769,7 +2774,6 @@ class MainWindow(QMainWindow):
         self.lbl_out_size = QLabel()
         self.lbl_out_size.setStyleSheet("color:#8fd0ff; font-weight:bold;")
         self.lbl_frames = QLabel()
-        self._update_frames_label()
         self.spin_fps.valueChanged.connect(self._update_frames_label)
         # 画布尺寸变化时同步刷新「输出尺寸」
         self.spin_width.valueChanged.connect(self._update_frames_label)
@@ -2783,8 +2787,16 @@ class MainWindow(QMainWindow):
         seg_row.addWidget(self.btn_segments)
         seg_row.addWidget(self.lbl_seg_status, 1)
         _seg_w = QWidget(); _seg_w.setLayout(seg_row)
+        # 预览模式：只渲染前 60 秒，快速出片检查效果
+        self.chk_preview = QCheckBox("预览模式（只生成前 60 秒）")
+        self.chk_preview.setToolTip(
+            "勾选后只渲染整条时间线的前 60 秒，用于快速预览效果\n"
+            "输出文件完整可播放，时长最长 60 秒；取消勾选则按分段时长完整渲染")
+        self.chk_preview.toggled.connect(self._update_frames_label)
+        self._update_frames_label()
         pf.addRow("生成方式", _seg_w)
         pf.addRow("帧率", self.spin_fps)
+        pf.addRow("", self.chk_preview)
         pf.addRow("输出倍率", self.combo_render_scale)
         pf.addRow("输出尺寸", self.lbl_out_size)
         pf.addRow("", self.lbl_frames)
@@ -2821,9 +2833,19 @@ class MainWindow(QMainWindow):
 
     def _update_frames_label(self, *_):
         segs = self.renderer.segments if self.renderer is not None else None
+        fps = self.spin_fps.value()
+        preview = self.chk_preview.isChecked()
+        cap = fps * _PREVIEW_MAX_S
         if segs:
-            total = int(round(sum(segs[1]) * self.spin_fps.value()))
-            self.lbl_frames.setText(f"总帧数: {total}（按分段时长）")
+            total = int(round(sum(segs[1]) * fps))
+            if preview and total > cap:
+                self.lbl_frames.setText(
+                    f"总帧数: {cap}（预览前 {_PREVIEW_MAX_S} 秒，完整 {total} 帧）")
+            else:
+                self.lbl_frames.setText(f"总帧数: {total}（按分段时长）")
+        elif preview:
+            self.lbl_frames.setText(
+                f"总帧数: 待设置（预览最多 {cap} 帧）")
         else:
             self.lbl_frames.setText("总帧数: 待设置（在「分段设置」里填截止时间）")
         # 输出实际像素尺寸 = 画布 × 倍率；窄画布倍率=1 时给出提示
@@ -3805,7 +3827,9 @@ class MainWindow(QMainWindow):
         fps = self.spin_fps.value()
         dur = self._default_duration_seconds()
         rscale = self.combo_render_scale.currentData() or 1
-        self.worker = RenderWorker(self.renderer, out_path, fps, dur, rscale)
+        max_dur = _PREVIEW_MAX_S if self.chk_preview.isChecked() else 0
+        self.worker = RenderWorker(self.renderer, out_path, fps, dur, rscale,
+                                   max_dur)
         self.worker.progress.connect(
             lambda done, t: self.progress.setValue(int(done / t * 100)))
         self.worker.finished_ok.connect(self._on_render_done)

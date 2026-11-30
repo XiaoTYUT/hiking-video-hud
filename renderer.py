@@ -2293,21 +2293,24 @@ class Renderer:
 
     def render_video(self, out_path: Path, fps: int, duration_s: int,
                      progress_cb=None, workers: int = 0,
-                     render_scale: int = 1) -> Path:
+                     render_scale: int = 1, max_duration_s: int = 0) -> Path:
         """渲染视频。workers: 并行进程数，0=自动(CPU 核数)，1=单进程。
 
         render_scale: 输出倍率（超采样）。1=按画布原始尺寸；>1 时像素数 ×N²，
         构图不变但文字/线条更清晰（用于「窄画布」视频被放大播放时避免发虚）。
+        max_duration_s: 预览模式上限（秒）。>0 时只渲染前 N 秒，用于快速出预览片。
         """
         saved = self._apply_render_scale(render_scale)
         try:
             return self._render_video_inner(out_path, fps, duration_s,
-                                            progress_cb, workers)
+                                            progress_cb, workers,
+                                            max_duration_s)
         finally:
             self._restore_render_scale(saved)
 
     def _render_video_inner(self, out_path: Path, fps: int, duration_s: int,
-                            progress_cb=None, workers: int = 0) -> Path:
+                            progress_cb=None, workers: int = 0,
+                            max_duration_s: int = 0) -> Path:
         # 越界预警：超出画布的轨迹在视频中会被裁剪，提前写入日志暴露问题
         x0, y0, x1, y1 = self.get_bounds()
         if x0 < 0 or y0 < 0 or x1 > self.width or y1 > self.height:
@@ -2315,6 +2318,11 @@ class Renderer:
                   f"超出画布 {self.width}x{self.height}，超出部分将被裁剪",
                   file=sys.stderr)
         total_frames, idx_list = self._build_frame_plan(fps, duration_s)
+        # 预览模式：只保留前 max_duration_s 秒的帧（分段/整段两种计划都适用）
+        if max_duration_s and max_duration_s > 0:
+            cap = max(1, int(fps) * int(max_duration_s))
+            if total_frames > cap:
+                total_frames, idx_list = cap, idx_list[:cap]
         # 心率读数按「播放秒」冻结：同一播放秒内的所有帧共用该秒起始帧的运动时间。
         # 视频倍速压缩时（1 秒播放 = 数十秒运动），读数也只每秒跳一次，不随帧连变。
         hr_times = None
