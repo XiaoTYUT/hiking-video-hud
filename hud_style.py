@@ -284,6 +284,11 @@ def _nodes_list(nodes) -> list:
     return out
 
 
+def nodes_payload(nodes) -> list:
+    """工程存档用：节点列表 → 可 JSON 序列化的 list。"""
+    return _nodes_list(nodes)
+
+
 def key_nodes_for(kml_path, data: dict | None = None) -> list | None:
     """共享样式里属于这份 KML 的关键节点。
 

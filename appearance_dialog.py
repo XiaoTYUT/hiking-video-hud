@@ -28,7 +28,7 @@ from PyQt5.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
 
 import hud_style as HS
 from renderer import (GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
-                      RING_PROGRESS_DEFAULT)
+                      RING_PROGRESS_DEFAULT, node_side, NODE_SIDE_LEFT)
 
 # 以百分比显示的缩放项（Renderer 里存的是 0.1~6 的倍率）
 PERCENT_ATTRS = {"panel_scale", "trajectory_scale", "map_scale"}
@@ -479,8 +479,10 @@ class AppearanceDialog(QDialog):
         r = self.host.get_renderer()
         nodes = list(getattr(r, "key_nodes", None) or []) if r else []
         self.list_nodes.clear()
-        for name, lon, lat in nodes:
-            item = QListWidgetItem(f"{name}   ({lon:.5f}, {lat:.5f})")
+        for node in nodes:
+            name, lon, lat = node[0], node[1], node[2]
+            side = "左" if node_side(node) == NODE_SIDE_LEFT else "右"
+            item = QListWidgetItem(f"{name}   ({lon:.5f}, {lat:.5f})  标签靠{side}")
             self.list_nodes.addItem(item)
 
     # ── 工程数据 ──

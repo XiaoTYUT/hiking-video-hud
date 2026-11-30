@@ -43,7 +43,9 @@ from renderer import (Renderer, format_duration,
                       ring_footprint, RING_PROGRESS_DEFAULT,
                       PANEL_BASE_W, PANEL_TOP_PAD, PANEL_ROW_H,
                       PANEL_LAST_H, PANEL_BOTTOM_PAD,
-                      _donkey_marker)
+                      _donkey_marker,
+                      node_side, normalize_key_nodes,
+                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT)
 from gauge_paint import paint_gauge
 from dashboard_paint import paint_panel
 from dashboard_skia import (hr_hit_regions, hr_move_element, hr_scale_element,
@@ -2781,11 +2783,7 @@ class MainWindow(QMainWindow):
                 if attr == "panel_fields":
                     r.panel_fields = list(val)
                 elif attr == "key_nodes":
-                    try:
-                        r.key_nodes = [(str(a), float(b), float(c))
-                                       for a, b, c in val]
-                    except (TypeError, ValueError):
-                        r.key_nodes = []
+                    r.key_nodes = normalize_key_nodes(val)
                 elif hasattr(r, attr):
                     setattr(r, attr, tuple(val) if isinstance(val, list) else val)
             r.hr_recompute()
@@ -3553,11 +3551,7 @@ class MainWindow(QMainWindow):
         # 关键节点（无文本框，仅写回 renderer）
         nodes = s.get("key_nodes")
         if nodes is not None and self.renderer is not None:
-            try:
-                self.renderer.key_nodes = [
-                    (str(a), float(b), float(c)) for a, b, c in nodes]
-            except (TypeError, ValueError):
-                self.renderer.key_nodes = []
+            self.renderer.key_nodes = normalize_key_nodes(nodes)
 
     def _apply_state_dict(self, s: dict):
         """从状态 dict 恢复轨迹/面板/地图位置 + 关键节点 + 分段（_load_kml 后调用）。"""
@@ -3631,12 +3625,8 @@ class MainWindow(QMainWindow):
             self.heart_item.sync_layout()
         nodes = s.get("key_nodes") or []
         if nodes:
-            try:
-                self.renderer.key_nodes = [(str(a), float(b), float(c))
-                                           for a, b, c in nodes]
-                self._rebuild_node_items()
-            except (TypeError, ValueError):
-                self.renderer.key_nodes = []
+            self.renderer.key_nodes = normalize_key_nodes(nodes)
+            self._rebuild_node_items()
         # 分段恢复（兼容新 dict 格式与旧 list 格式）
         segs = s.get("segments")
         cuts = durs = None
@@ -4082,7 +4072,8 @@ class MainWindow(QMainWindow):
                                if self.renderer else [128, 128, 128]),
             "panel_bg_alpha_pct": (self.renderer.panel_bg_alpha_pct
                                    if self.renderer else 45.0),
-            "key_nodes": (list(self.renderer.key_nodes)
+            # 节点写 JSON 友好的 list，带方向时保留第 4 位
+            "key_nodes": (HS.nodes_payload(self.renderer.key_nodes)
                           if self.renderer else []),
             # segments 用新 dict 格式（cuts / durations）
             "segments": ({"cuts": list(self.renderer.segments[0]),

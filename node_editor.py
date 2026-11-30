@@ -19,7 +19,8 @@ from io import BytesIO
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
-from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QGraphicsEllipseItem,
+from PyQt5.QtWidgets import (QApplication, QDialog, QDialogButtonBox,
+                             QGraphicsEllipseItem,
                              QGraphicsPathItem, QGraphicsPixmapItem,
                              QGraphicsPolygonItem, QGraphicsScene,
                              QGraphicsTextItem, QGraphicsView, QGroupBox,
@@ -27,13 +28,16 @@ from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QGraphicsEllipseItem,
                              QPushButton, QTextEdit, QVBoxLayout)
 
 from renderer import (Renderer, _fetch_tile, _lonlat_to_webmerc_px,
-                      _webmerc_px_to_lonlat, _wgs84_to_gcj02)
+                      _webmerc_px_to_lonlat, _wgs84_to_gcj02,
+                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT, node_side,
+                      normalize_key_nodes)
 
 
 # ─────────────────────── 关键节点编辑对话框 ───────────────────────
 
 class NodeView(QGraphicsView):
-    """关键节点编辑器视图：滚轮缩放、方向键平移、右键添加节点、左键删除节点。"""
+    """关键节点编辑器视图：滚轮缩放、方向键平移、右键添加节点、
+    左键删除节点、双击节点切换标签左右。"""
 
     def __init__(self, scene, dlg):
         super().__init__(scene)
@@ -42,6 +46,11 @@ class NodeView(QGraphicsView):
         self.setRenderHint(QPainter.Antialiasing)
         self.setBackgroundBrush(QBrush(QColor(0x10, 0x10, 0x18)))
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+        # 左键删除要等过双击间隔：双击是「切换标签方向」，不能被第一次点击误删
+        self._pending_del = -1
+        self._del_timer = QTimer(self)
+        self._del_timer.setSingleShot(True)
+        self._del_timer.timeout.connect(self._delete_pending)
 
     def wheelEvent(self, ev):
         f = 1.15 if ev.angleDelta().y() > 0 else 1 / 1.15
@@ -79,27 +88,52 @@ class NodeView(QGraphicsView):
             self.dlg.try_add_node_at(sp)
             ev.accept()
         elif ev.button() == Qt.LeftButton:
-            self.dlg.try_remove_node_at(sp)
+            idx = self.dlg.node_index_at(sp)
+            if idx < 0:
+                super().mousePressEvent(ev)
+                return
+            # 延迟删除：若紧接着是双击，则改为切换标签方向
+            self._pending_del = idx
+            self._del_timer.start(QApplication.doubleClickInterval())
             ev.accept()
         else:
             super().mousePressEvent(ev)
 
+    def mouseDoubleClickEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            sp = self.mapToScene(ev.pos())
+            idx = self.dlg.node_index_at(sp)
+            if idx >= 0:
+                self._del_timer.stop()
+                self._pending_del = -1
+                self.dlg.toggle_node_side(idx)
+                ev.accept()
+                return
+        super().mouseDoubleClickEvent(ev)
+
+    def _delete_pending(self):
+        """双击窗口内没有第二次点击 → 按左键删除处理。"""
+        idx, self._pending_del = self._pending_del, -1
+        if idx >= 0:
+            self.dlg.remove_node_index(idx)
+
 
 class NodeMarkItem(QGraphicsEllipseItem):
-    """关键节点标记（带名称标签），右键添加/左键删除。"""
+    """关键节点标记（带名称标签）：双击切换标签左右，左键删除。"""
 
-    def __init__(self, name: str, x: float, y: float, dlg):
+    def __init__(self, name: str, x: float, y: float, dlg, side: str = NODE_SIDE_RIGHT):
         r = 10
         super().__init__(x - r, y - r, 2 * r, 2 * r)
         self._name = name
         self._cx, self._cy = x, y
+        self._side = side
         self.dlg = dlg
         self.setTransformOriginPoint(x, y)
         c = dlg._node_color
         self.setBrush(QBrush(QColor(c.red(), c.green(), c.blue(), 235)))
         self.setPen(QPen(QColor(255, 255, 255, 235), 2))
         self.setZValue(10)
-        # 名称标签：半透明黑底胶囊 + 白字
+        # 名称标签：半透明黑底胶囊 + 白字（方向与视频端一致）
         f = QFont("Microsoft YaHei")
         f.setPixelSize(14)
         label = QGraphicsTextItem(name, self)
@@ -107,7 +141,10 @@ class NodeMarkItem(QGraphicsEllipseItem):
         label.setFont(f)
         fm = QFontMetrics(f)
         adv = fm.horizontalAdvance(name)
-        bx = x + 12 - 6
+        if side == NODE_SIDE_LEFT:
+            bx = x - 18 - adv          # 胶囊右边缘让开圆点
+        else:
+            bx = x + 12 - 6
         by = y - 22 - 4
         # 黑底胶囊
         bg_path = QPainterPath()
@@ -125,15 +162,17 @@ class NodeMarkItem(QGraphicsEllipseItem):
         tp_item.setBrush(QBrush(QColor(255, 255, 255, 255)))
         tp_item.setPos(bx + 6, by + 4 + fm.ascent())
         tp_item.setAcceptedMouseButtons(Qt.NoButton)
-        self.setToolTip(f"节点「{name}」——左键删除")
+        side_txt = "靠左" if side == NODE_SIDE_LEFT else "靠右"
+        self.setToolTip(f"节点「{name}」（标签{side_txt}）\n"
+                        "双击：切换标签左右\n左键单击：删除")
 
 
 class NodeEditorDialog(QDialog):
     """关键节点编辑器：JSON 输入 + 右键点击轨迹添加 + 地图背景。
 
-    - 数据模型：nodes = [(name, lon, lat), ...]
+    - 数据模型：nodes = [(name, lon, lat, side), ...]，side = "left"/"right"
     - 右键点击轨迹附近 → 吸附最近轨迹点 → 弹窗命名 → 添加
-    - 左键点击已有节点 → 删除
+    - 左键点击已有节点 → 删除；双击节点 → 切换标签靠左/靠右
     - JSON 输入框：实时解析并刷新预览
     - 确定：写回 renderer.key_nodes
     """
@@ -143,8 +182,8 @@ class NodeEditorDialog(QDialog):
         self.setWindowTitle("关键节点编辑器")
         self.resize(1100, 780)
         self.renderer = renderer
-        # 节点数据（编辑副本，确定时写回）
-        self.nodes = list(renderer.key_nodes) if renderer.key_nodes else []
+        # 节点数据（编辑副本，确定时写回）；统一成带方向的四元组
+        self.nodes = normalize_key_nodes(renderer.key_nodes)
         # 节点颜色（与主窗口一致）
         nc = getattr(renderer, "node_color", (255, 200, 60))
         self._node_color = QColor(int(nc[0]), int(nc[1]), int(nc[2]))
@@ -159,7 +198,8 @@ class NodeEditorDialog(QDialog):
         self._tile_timer.timeout.connect(self._refresh_map_tiles)
 
         lay = QVBoxLayout(self)
-        tip = QLabel("滚轮缩放 · 方向键平移 · **右键点击轨迹添加节点** · 左键点击节点删除\n"
+        tip = QLabel("滚轮缩放 · 方向键平移 · **右键点击轨迹添加节点** · "
+                     "左键点击节点删除 · **双击节点切换标签靠左/靠右**\n"
                      "下方 JSON 框可直接编辑（修改后点「应用 JSON」刷新预览）")
         tip.setWordWrap(True)
         lay.addWidget(tip)
@@ -398,9 +438,10 @@ class NodeEditorDialog(QDialog):
             self.scene.removeItem(it)
         self._node_items = []
         r = self.renderer
-        for name, lon, lat in self.nodes:
+        for node in self.nodes:
+            name, lon, lat = node[0], node[1], node[2]
             x, y = r._project(lon, lat)
-            item = NodeMarkItem(name, x, y, self)
+            item = NodeMarkItem(name, x, y, self, node_side(node))
             self.scene.addItem(item)
             self._node_items.append(item)
         self._update_marker_scale()
@@ -433,31 +474,54 @@ class NodeEditorDialog(QDialog):
         if not ok:
             return False
         name = name.strip() or default_name
-        self.nodes.append((name, lon, lat))
+        self.nodes.append((name, lon, lat, NODE_SIDE_RIGHT))
+        self._rebuild_node_items()
+        self._sync_json_from_nodes()
+        return True
+
+    def node_index_at(self, scene_pos) -> int:
+        """命中测试：返回点击位置附近节点的下标（无则 -1）。"""
+        m = self.view.transform().m11()
+        thr2 = (25.0 / m if m > 0 else 25.0) ** 2
+        for i, it in enumerate(self._node_items):
+            d2 = (it._cx - scene_pos.x()) ** 2 + (it._cy - scene_pos.y()) ** 2
+            if d2 <= thr2:
+                return i
+        return -1
+
+    def remove_node_index(self, idx: int) -> bool:
+        """删除指定下标的节点。"""
+        if 0 <= idx < len(self.nodes):
+            del self.nodes[idx]
+            self._rebuild_node_items()
+            self._sync_json_from_nodes()
+            return True
+        return False
+
+    def toggle_node_side(self, idx: int) -> bool:
+        """切换该节点标签的靠左/靠右。"""
+        if not (0 <= idx < len(self.nodes)):
+            return False
+        name, lon, lat, side = self.nodes[idx]
+        new_side = (NODE_SIDE_RIGHT if side == NODE_SIDE_LEFT
+                    else NODE_SIDE_LEFT)
+        self.nodes[idx] = (name, lon, lat, new_side)
         self._rebuild_node_items()
         self._sync_json_from_nodes()
         return True
 
     def try_remove_node_at(self, scene_pos) -> bool:
         """左键：删除点击位置附近的节点。"""
-        m = self.view.transform().m11()
-        thr2 = (25.0 / m if m > 0 else 25.0) ** 2
-        for i, it in enumerate(self._node_items):
-            d2 = (it._cx - scene_pos.x()) ** 2 + (it._cy - scene_pos.y()) ** 2
-            if d2 <= thr2:
-                if i < len(self.nodes):
-                    del self.nodes[i]
-                self._rebuild_node_items()
-                self._sync_json_from_nodes()
-                return True
-        return False
+        idx = self.node_index_at(scene_pos)
+        return self.remove_node_index(idx) if idx >= 0 else False
 
     # ── JSON 同步 ──
 
     def _sync_json_from_nodes(self):
-        """nodes → JSON 文本框。"""
+        """nodes → JSON 文本框（带 side，缺省即靠右）。"""
         self.txt_json.setPlainText(json.dumps(
-            [{"name": a, "lon": b, "lat": c} for a, b, c in self.nodes],
+            [{"name": a, "lon": b, "lat": c, "side": d}
+             for a, b, c, d in self.nodes],
             ensure_ascii=False, indent=1))
 
     def _apply_json_to_preview(self):
@@ -499,10 +563,14 @@ class NodeEditorDialog(QDialog):
                                     f"第 {i+1} 项 lon/lat 不是数字")
                 return
             name = str(name_v) if name_v is not None else f"节点{i+1}"
-            nodes.append((name, lon, lat))
+            side_v = _pick(item, ["side", "direction", "方向"])
+            side = (NODE_SIDE_LEFT
+                    if side_v is not None and str(side_v).strip().lower()
+                    in ("left", "l", "左") else NODE_SIDE_RIGHT)
+            nodes.append((name, lon, lat, side))
         self.nodes = nodes
         self._rebuild_node_items()
 
     def result_nodes(self):
-        """确定时调用：返回编辑后的节点列表。"""
+        """确定时调用：返回编辑后的节点列表（含标签方向）。"""
         return list(self.nodes)
