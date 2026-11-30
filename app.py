@@ -23,7 +23,7 @@ from PIL import Image, ImageDraw
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QGraphicsView, QGraphicsScene,
     QGraphicsItem, QGraphicsPathItem, QGraphicsRectItem, QGraphicsEllipseItem,
-    QGraphicsTextItem, QGraphicsPolygonItem,
+    QGraphicsTextItem, QGraphicsSimpleTextItem, QGraphicsPolygonItem,
     QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QSpinBox,
     QDoubleSpinBox,
     QFileDialog, QMessageBox, QGroupBox, QFormLayout, QTextEdit,
@@ -2960,7 +2960,8 @@ class MainWindow(QMainWindow):
                 self.map_item.refresh_preview()
         if attr in ("start_color", "end_color"):
             self._refresh_start_end_dots()
-        if attr == "node_radius":
+        if attr in ("node_radius", "node_font_size", "node_text_alpha_pct",
+                    "node_color"):
             self._rebuild_node_items()
         if attr in ("position_style", "position_size"):
             self._rebuild_position_preview()
@@ -3123,14 +3124,17 @@ class MainWindow(QMainWindow):
             bg.setBrush(QBrush(QColor(0, 0, 0, 115)))
             bg.setAcceptedMouseButtons(Qt.NoButton)
             bg.setFlag(QGraphicsItem.ItemIsSelectable, False)
-            # 白字（路径填充，无描边）
-            tp = QPainterPath()
-            tp.addText(0, 0, f, name)
-            label = QGraphicsPathItem(tp, self.trajectory_item)
+            # 白字（用文字项而非路径：文字项按屏幕分辨率栅格化，
+            # 缩放预览时笔画不会变细发灰，与视频端不透明白字一致）
+            alpha = int(round(float(getattr(self.renderer, "node_text_alpha_pct",
+                                            100.0)) * 255.0 / 100.0))
+            label = QGraphicsSimpleTextItem(name, self.trajectory_item)
+            label.setFont(f)
             label.setPen(QPen(Qt.NoPen))
-            label.setBrush(QBrush(QColor(255, 255, 255, 255)))
-            # addText 以基线为 y=0；对齐视频端左上角锚点 (x+半径+4, y-22)
-            label.setPos(x + node_r + 4, y - 22 + fm.ascent())
+            label.setBrush(QBrush(QColor(255, 255, 255, max(0, min(255, alpha)))))
+            # 对齐视频端左上角锚点 (x+半径+4, y-22)
+            lb = label.boundingRect()
+            label.setPos(x + node_r + 4 - lb.left(), y - 22 - lb.top())
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
             self._node_items.extend([dot, bg, label])
@@ -3887,6 +3891,8 @@ class MainWindow(QMainWindow):
                                if self.renderer else 41),
             "node_radius": (self.renderer.node_radius
                             if self.renderer else 8.0),
+            "node_text_alpha_pct": (self.renderer.node_text_alpha_pct
+                                    if self.renderer else 100.0),
             "position_style": (self.renderer.position_style
                                if self.renderer else "donkey"),
             "position_size": (self.renderer.position_size

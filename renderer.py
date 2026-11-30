@@ -1026,6 +1026,7 @@ class Renderer:
         self.trajectory_center = (width / 2, height / 2)
         self.trajectory_width: int = 16         # 轨迹基础线宽（未走段；已走段 = +1px）
         self.node_font_size: int = 41           # 关键节点名称字号（粗体）
+        self.node_text_alpha_pct: float = 100.0  # 关键节点文字不透明度 0-100%
         self.node_radius: float = 8.0           # 关键节点圆点半径（px，随轨迹缩放）
         # 轨迹上的实时位置标记：donkey 驴头（恒正立，最顶层）/ dot 红点光晕
         self.position_style: str = "donkey"
@@ -1314,6 +1315,7 @@ class Renderer:
         self._elev_cache = None
         # 兼容旧快照：补齐关键节点属性
         self.node_radius = getattr(self, "node_radius", 8.0)
+        self.node_text_alpha_pct = getattr(self, "node_text_alpha_pct", 100.0)
         self.position_style = getattr(self, "position_style", "donkey")
         self.position_size = getattr(self, "position_size", 48.0)
         # 兼容旧快照：补齐心率卡属性
@@ -1505,6 +1507,7 @@ class Renderer:
             node_r = max(1, int(round(self.node_radius * ts * ss)))
             node_font = load_font(max(9, int(round(self.node_font_size * ts * ss))))
             node_rgb = self.node_color + (255,)
+            text_a = _pct_alpha(self.node_text_alpha_pct)
             for name, nx, ny in self.get_node_projected():
                 d.ellipse([nx - node_r, ny - node_r, nx + node_r, ny + node_r],
                           outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
@@ -1520,7 +1523,7 @@ class Renderer:
                 d.rounded_rectangle([x0, y0, x1, y1],
                                     radius=bar_h / 2,   # 胶囊形
                                     fill=(0, 0, 0, 115))
-                d.text((tx, ty), name, fill=(255, 255, 255, 255),
+                d.text((tx, ty), name, fill=(255, 255, 255, text_a),
                        font=node_font)
 
         # 2c) 当前位置标记（最后绘制 = 层级最高：盖住轨迹、关键节点标签与起终点，
