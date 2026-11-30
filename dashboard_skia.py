@@ -715,6 +715,12 @@ def _hr_values(r, idx_f: float, hr_time):
     return hr, beats
 
 
+def _beat_phase(r, beats: float, offset: float = 0.0) -> float:
+    """心跳相位（0..1）：渲染期间按 _hr_beat_scale 缩放，低帧率下不产生混叠。"""
+    s = float(getattr(r, "_hr_beat_scale", 1.0))
+    return ((float(beats) - float(offset)) * s) % 1.0
+
+
 def _beat_env(u: float) -> float:
     """一拍内的双峰包络（主搏 + 次搏），u 为心跳相位 0..1，峰值约 1。"""
     u = float(u) % 1.0
@@ -827,7 +833,7 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
     }
 
     # 心跳：一拍内双峰包络，幅度随心率强度增大（高强度时跳动更夸张）
-    u = beats % 1.0
+    u = _beat_phase(r, beats)
     env = _beat_env(u)
     inten = hr_intensity(hr, r.hr_max)
     amp = 0.060 + 0.120 * inten
@@ -983,7 +989,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
             fr = j / samples
             x = x0 + (x1 - x0) * fr
             back = (1.0 - fr) * HR_WAVE_WINDOW_S
-            u = (beats - back * hr / 60.0) % 1.0
+            u = _beat_phase(r, beats, back * hr / 60.0)
             y = by - amp * ecg_wave(u)
             wave.moveTo(x, y) if j == 0 else wave.lineTo(x, y)
         c.drawPath(wave, _stroke(_c(zc, 240), max(1.0, 1.7 * k)))
@@ -1012,7 +1018,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0):
         label = parts["label"]
         value = parts["value"]
         cx, cy = heart["cx"], heart["cy"]
-        u = beats % 1.0
+        u = _beat_phase(r, beats)
         inten = hr_intensity(hr, r.hr_max)
         # 1) 声呐脉冲：两圈错开半拍，心率越高扩散越远、越亮、线越粗
         ring_scale = float(r.hr_pulse_scale) / 100.0
