@@ -9,6 +9,7 @@ import copy
 import json
 import os
 import sys
+import time
 import traceback
 import math
 from io import BytesIO
@@ -17,7 +18,7 @@ from pathlib import Path
 from PyQt5.QtCore import Qt, QPointF, QRectF, QThread, pyqtSignal, QStandardPaths, QTimer
 from PyQt5.QtGui import (QPen, QColor, QBrush, QPainterPath, QPainter, QFont,
                          QFontMetrics, QPixmap, QPolygonF, QTransform,
-                         QLinearGradient, QCursor)
+                         QLinearGradient, QCursor, QKeySequence)
 from PIL import Image, ImageDraw
 
 from PyQt5.QtWidgets import (
@@ -31,7 +32,7 @@ from PyQt5.QtWidgets import (
     QCheckBox, QGridLayout, QColorDialog, QDialog, QDialogButtonBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QMenu, QToolButton,
     QComboBox, QGraphicsPixmapItem,
-    QInputDialog, QScrollArea, QTabWidget,
+    QInputDialog, QScrollArea, QTabWidget, QShortcut,
 )
 
 from renderer import (Renderer, format_duration,
@@ -2566,6 +2567,11 @@ class MainWindow(QMainWindow):
         self._seg_traj_style: str = _TRAJ_STYLE_GLOBAL
         # 加载工程期间置 True：抑制 _sync/_mark_dirty 把"恢复布局"误判为用户改动
         self._loading: bool = False
+        # 撤销栈（Ctrl+Z）：只记录仪表盘样式/布局的状态快照，不涉及轨迹数据
+        self._undo_stack: list[dict] = []
+        self._undo_base: dict | None = None
+        self._undo_time: float = 0.0
+        self._undo_limit: int = 80
         # 改动后防抖写共享样式：短视频仪表盘随后读取即同步同一套配置
         self._style_sync_timer = QTimer(self)
         self._style_sync_timer.setSingleShot(True)
@@ -2636,6 +2642,14 @@ class MainWindow(QMainWindow):
         act_reset = tb.addAction("↺ 重置布局")
         act_reset.triggered.connect(self.on_reset_layout)
 
+        act_undo = tb.addAction("↶ 撤销")
+        act_undo.setToolTip("撤销上一次仪表盘样式/布局改动（Ctrl+Z）")
+        act_undo.triggered.connect(self.on_undo)
+        # Ctrl+Z 用应用级快捷键：外观配置窗口是独立窗口，聚焦在那里也要能撤销
+        self._undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._undo_shortcut.setContext(Qt.ApplicationShortcut)
+        self._undo_shortcut.activated.connect(self.on_undo)
+
         tb.addSeparator()
 
         self.btn_render = QPushButton("🎬 生成视频")
@@ -2674,7 +2688,141 @@ class MainWindow(QMainWindow):
         """标记工程有未保存改动并刷新标题。加载期间不触发。"""
         if self._loading:
             return
+        self._note_visual_change()
         # 共享外观同步：停手 0.8 秒后写入，小仪表盘下次读取即同步
+        self._style_sync_timer.start(800)
+        if not self._project_dirty:
+            self._project_dirty = True
+            self._update_title()
+
+    # ── 撤销（Ctrl+Z）──
+    # 记录的是「仪表盘外观 + 布局」快照：样式配置项、各组件位置/尺寸/缩放、
+    # 数据项与关键节点。轨迹数据、分段、画布尺寸不参与。
+
+    _UNDO_LAYOUT_KEYS = (
+        "panel_pos", "panel_scale", "trajectory_offset", "trajectory_scale",
+        "map_pos", "map_scale", "map_size",
+        "slope_gauge_pos", "slope_gauge_size",
+        "elev_profile_pos", "elev_profile_w", "elev_profile_h",
+        "progress_ring_pos", "progress_ring_size",
+        "hr_card_pos", "hr_card_w", "hr_card_h",
+    )
+    _UNDO_COALESCE_S = 0.7     # 连续拖动/输入合并成一步的时间窗（秒）
+
+    def _visual_state(self) -> dict:
+        """当前仪表盘外观与布局的浅拷贝快照（可直接比较、可直接回写）。"""
+        r = self.renderer
+        if r is None:
+            return {}
+        snap: dict = {}
+        for attr in list(HS.STYLE_KEYS) + list(self._UNDO_LAYOUT_KEYS):
+            if not hasattr(r, attr):
+                continue
+            v = getattr(r, attr)
+            snap[attr] = list(v) if isinstance(v, (list, tuple)) else v
+        snap["panel_fields"] = list(getattr(r, "panel_fields", []) or [])
+        snap["key_nodes"] = [tuple(n) for n in (getattr(r, "key_nodes", None) or [])]
+        return snap
+
+    def _note_visual_change(self) -> None:
+        """任何可能改动仪表盘的路径都会走到这里：把上一状态压入撤销栈。
+
+        连续拖动（每帧都会 _sync）按时间窗合并，避免一步拖拽塞满整个栈。
+        """
+        if self._loading or self.renderer is None:
+            return
+        snap = self._visual_state()
+        if not snap:
+            return
+        if self._undo_base is None:
+            self._undo_base = snap
+            return
+        if snap == self._undo_base:
+            return
+        now = time.monotonic()
+        if (self._undo_stack and now - self._undo_time < self._UNDO_COALESCE_S):
+            self._undo_base = snap          # 并入上一步
+            self._undo_time = now
+            return
+        self._undo_stack.append(self._undo_base)
+        if len(self._undo_stack) > self._undo_limit:
+            self._undo_stack.pop(0)
+        self._undo_base = snap
+        self._undo_time = now
+
+    def _reset_undo_baseline(self) -> None:
+        """载入工程/重置布局后调用：清空历史，以当前状态作为撤销起点。"""
+        self._undo_stack.clear()
+        self._undo_base = self._visual_state() or None
+        self._undo_time = 0.0
+
+    def on_undo(self):
+        """Ctrl+Z：回退到上一次仪表盘样式/布局状态。"""
+        if self.renderer is None:
+            return
+        if not self._undo_stack:
+            self.statusBar().showMessage("没有可撤销的操作", 2000)
+            return
+        snap = self._undo_stack.pop()
+        self._apply_visual_state(snap)
+        self._undo_base = self._visual_state()
+        self._undo_time = 0.0
+        self.statusBar().showMessage(
+            f"↶ 已撤销（还可撤销 {len(self._undo_stack)} 步）", 2500)
+
+    def _apply_visual_state(self, snap: dict) -> None:
+        """把快照写回渲染器并刷新画布预览（不重载 KML、不重置视图）。"""
+        r = self.renderer
+        if r is None or not snap:
+            return
+        self._loading = True
+        try:
+            for attr, val in snap.items():
+                if attr == "panel_fields":
+                    r.panel_fields = list(val)
+                elif attr == "key_nodes":
+                    try:
+                        r.key_nodes = [(str(a), float(b), float(c))
+                                       for a, b, c in val]
+                    except (TypeError, ValueError):
+                        r.key_nodes = []
+                elif hasattr(r, attr):
+                    setattr(r, attr, tuple(val) if isinstance(val, list) else val)
+            r.hr_recompute()
+            # 显示开关按恢复后的值重建/移除预览项
+            for kind, name, cls in (("map", "map_item", MapPanelItem),
+                                    ("gauge", "gauge_item", SlopeGaugeItem),
+                                    ("elev", "elev_item", ElevProfileItem),
+                                    ("ring", "ring_item", ProgressRingItem),
+                                    ("heart", "heart_item", HeartCardItem)):
+                self._ensure_item(kind, name, cls)
+            # 位置与缩放
+            if self.trajectory_item is not None:
+                self.trajectory_item.setPos(*r.trajectory_offset)
+                self.trajectory_item.setScale(r.trajectory_scale)
+            if self.panel_item is not None:
+                self.panel_item.setPos(*r.panel_pos)
+                self.panel_item._s = r.panel_scale
+                self.panel_item._apply_scale()
+            if self.map_item is not None:
+                self.map_item.setPos(*r.map_pos)
+                self.map_item._s = r.map_scale
+                size = r.map_size * r.map_scale
+                self.map_item.setRect(0, 0, size, size)
+            if self.gauge_item is not None:
+                self.gauge_item.setPos(*r.slope_gauge_pos)
+            if self.heart_item is not None:
+                self.heart_item.invalidate_base_cache()
+            self._refresh_style_items()
+            self._rebuild_position_preview()
+            self._refresh_start_end_dots()
+            if self.map_item is not None:
+                self.map_item.refresh_preview()
+            self.scene.update()
+        finally:
+            self._loading = False
+        self.appearance_dlg.refresh_from_renderer()
+        # 只标脏、不再记撤销点（否则回退本身会被当成一次新改动压栈）
         self._style_sync_timer.start(800)
         if not self._project_dirty:
             self._project_dirty = True
@@ -3499,6 +3647,7 @@ class MainWindow(QMainWindow):
         self._apply_segments_to_ui()
         self.appearance_dlg.refresh_from_renderer()
         self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
+        self._reset_undo_baseline()    # 布局恢复完毕，以此状态作为撤销起点
 
     def _refresh_style_items(self):
         """外观参数被直接套到 renderer 后，刷新各预览项（不改位置）。"""
@@ -3698,6 +3847,7 @@ class MainWindow(QMainWindow):
 
         self.btn_render.setEnabled(True)
         self._apply_segments_to_ui()   # 新轨迹 → 分段按 renderer.segments 刷新状态
+        self._reset_undo_baseline()    # 换轨迹后旧的撤销点全部失效
         self.statusBar().showMessage(
             f"已加载: {path.name}  |  轨迹点: {len(self.renderer.points)}  |  "
             f"里程: {self.renderer.cum_dist[-1]/1000:.2f} km  |  "
