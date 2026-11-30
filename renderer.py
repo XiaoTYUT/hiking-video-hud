@@ -983,63 +983,13 @@ class Renderer:
         self._hr_compress = 1.0    # 时间压缩比（轨迹秒/播放秒），渲染前由 render_video 设置
 
         points, meta = parse_kml(kml_path)
-        self.points = points
-        self.meta = meta
-        self.points_smoothed = smooth_elevation(points, 15)
-
-        # 累计爬升：脚本计算逐点进度，最终值对齐到 KML 元数据 ElevationGain
-        raw_ascent = compute_cumulative_ascent(self.points_smoothed)
-        meta_ascent = float(meta.get("elev_gain_m", 0))
-        if raw_ascent[-1] > 0 and meta_ascent > 0:
-            scale = meta_ascent / raw_ascent[-1]
-            self.cum_ascent = [v * scale for v in raw_ascent]
-        else:
-            self.cum_ascent = raw_ascent
-
-        # 累计里程：脚本计算逐点进度，最终值对齐到 KML 元数据 Distance
-        raw_dist = compute_cumulative_distance(points)
-        meta_dist = float(meta.get("distance_m", 0))
-        if raw_dist[-1] > 0 and meta_dist > 0:
-            scale = meta_dist / raw_dist[-1]
-            self.cum_dist = [v * scale for v in raw_dist]
-        else:
-            self.cum_dist = raw_dist
-
-        # 海拔一览图：距离归一化横坐标 + 海拔范围（渲染端与 GUI 预览共用，
-        # 逐帧只做 O(n) 折线绘制，无需重复计算）
-        n_pts = len(points)
-        total_dist = self.cum_dist[-1] if self.cum_dist else 0.0
-        if total_dist > 0:
-            self._elev_frac = [d / total_dist for d in self.cum_dist]
-        else:
-            self._elev_frac = ([i / (n_pts - 1) for i in range(n_pts)]
-                               if n_pts > 1 else [0.0])
-        elevs = [p[2] for p in self.points_smoothed]
-        self.elev_min = min(elevs)
-        self.elev_max = max(elevs)
-
-        # 当前坡度（百分比 %，平滑海拔 + 对称窗口，物理裁剪 ±60%）
-        self.slope_pct = compute_slope_pct(
-            points, [p[2] for p in self.points_smoothed])
-        # 静止段（窗口位移 <5m）坡度无意义：不参与坡度仪均值，避免起点被 0 拉平
-        self.slope_mask = compute_slope_mask(points)
-        # 当前配速（优先 KML 瞬时速度，停顿点为 None）
-        self.pace_s = compute_pace_s_per_km(points, list(meta.get("speeds", [])))
-
-        self.cum_time = [p[3] for p in points]
-        # 时长口径（元数据优先，见 parse_kml 注释）：
-        #   total_active_s = 运动耗时（墙钟 - PauseTime）
-        #   total_wall_s   = 总耗时（墙钟）
-        # cum_time(when) 只驱动节奏，动态显示值按比例映射到两个口径
-        self.total_active_s = meta["total_active_s"]
-        self.total_wall_s = float(meta.get("total_wall_s", 0.0)) or self.total_active_s
-        self.pause_s = float(meta.get("pause_s", 0.0))
-        self.when_span_s = float(meta.get("when_span_s", 0.0)) or max(self.cum_time[-1], 1e-9)
-
-        # 投影（基于原始画布的默认布局）
-        self._project = compute_projection(points, width, height, self.proj_margin)
-        self.base_projected = [(self._project(lon, lat))
-                               for lon, lat, _, _ in points]
+        self.kml_path = Path(kml_path)
+        # 整条轨迹的原始数据：切到子轨迹后仍保留全量，便于切回完整轨迹
+        self.full_points = points
+        self.full_meta = meta
+        self.subrange: tuple[int, int] | None = None   # 当前是否只渲染子轨迹
+        self.sub_start_s: float = 0.0                  # 子轨迹起点在整条轨迹上的秒数
+        self._derive(points, meta)
 
         # 关键节点：用户通过 GUI 填入的 (名称, 经度, 纬度)
         self.key_nodes: List[Tuple[str, float, float, str]] = []
@@ -1204,6 +1154,119 @@ class Renderer:
         self.font_big = load_font(24)
         self.font_small = load_font(16)
         self.font_title = load_font(22)
+
+    def _derive(self, points, meta) -> None:
+        """按给定点集重算全部派生数据（统计 / 坡度 / 配速 / 投影）。
+
+        整条轨迹与子轨迹共用这一套逻辑：子轨迹只是把 points 换成切片，
+        里程、爬升、海拔范围、海拔图横坐标等自然只覆盖选中部分。
+        """
+        self.points = points
+        self.meta = meta
+        self.points_smoothed = smooth_elevation(points, 15)
+
+        # 累计爬升：脚本计算逐点进度，最终值对齐到 KML 元数据 ElevationGain
+        raw_ascent = compute_cumulative_ascent(self.points_smoothed)
+        meta_ascent = float(meta.get("elev_gain_m", 0))
+        if raw_ascent[-1] > 0 and meta_ascent > 0:
+            scale = meta_ascent / raw_ascent[-1]
+            self.cum_ascent = [v * scale for v in raw_ascent]
+        else:
+            self.cum_ascent = raw_ascent
+
+        # 累计里程：脚本计算逐点进度，最终值对齐到 KML 元数据 Distance
+        raw_dist = compute_cumulative_distance(points)
+        meta_dist = float(meta.get("distance_m", 0))
+        if raw_dist[-1] > 0 and meta_dist > 0:
+            scale = meta_dist / raw_dist[-1]
+            self.cum_dist = [v * scale for v in raw_dist]
+        else:
+            self.cum_dist = raw_dist
+
+        # 海拔一览图：距离归一化横坐标 + 海拔范围（渲染端与 GUI 预览共用，
+        # 逐帧只做 O(n) 折线绘制，无需重复计算）
+        n_pts = len(points)
+        total_dist = self.cum_dist[-1] if self.cum_dist else 0.0
+        if total_dist > 0:
+            self._elev_frac = [d / total_dist for d in self.cum_dist]
+        else:
+            self._elev_frac = ([i / (n_pts - 1) for i in range(n_pts)]
+                               if n_pts > 1 else [0.0])
+        elevs = [p[2] for p in self.points_smoothed]
+        self.elev_min = min(elevs)
+        self.elev_max = max(elevs)
+
+        # 当前坡度（百分比 %，平滑海拔 + 对称窗口，物理裁剪 ±60%）
+        self.slope_pct = compute_slope_pct(
+            points, [p[2] for p in self.points_smoothed])
+        # 静止段（窗口位移 <5m）坡度无意义：不参与坡度仪均值，避免起点被 0 拉平
+        self.slope_mask = compute_slope_mask(points)
+        # 当前配速（优先 KML 瞬时速度，停顿点为 None）
+        self.pace_s = compute_pace_s_per_km(points, list(meta.get("speeds", [])))
+
+        self.cum_time = [p[3] for p in points]
+        # 时长口径（元数据优先，见 parse_kml 注释）：
+        #   total_active_s = 运动耗时（墙钟 - PauseTime）
+        #   total_wall_s   = 总耗时（墙钟）
+        # cum_time(when) 只驱动节奏，动态显示值按比例映射到两个口径
+        self.total_active_s = meta["total_active_s"]
+        self.total_wall_s = float(meta.get("total_wall_s", 0.0)) or self.total_active_s
+        self.pause_s = float(meta.get("pause_s", 0.0))
+        self.when_span_s = float(meta.get("when_span_s", 0.0)) or max(self.cum_time[-1], 1e-9)
+
+        # 投影（基于原始画布的默认布局）
+        self._project = compute_projection(points, self.width, self.height,
+                                           self.proj_margin)
+        self.base_projected = [(self._project(lon, lat))
+                               for lon, lat, _, _ in points]
+
+    def set_subrange(self, start_idx: int, end_idx: int) -> bool:
+        """只保留 full_points[start_idx..end_idx] 作为当前轨迹。
+
+        效果等同「把其余轨迹删掉」：总览地图、主地图、海拔图、里程/爬升/
+        耗时等全部按切片重算。返回 False 表示区间无效（点数不足）。
+        """
+        base = self.full_points
+        n = len(base)
+        if n < 2:
+            return False
+        i0 = max(0, min(int(start_idx), n - 1))
+        i1 = max(0, min(int(end_idx), n - 1))
+        if i1 - i0 < 1:
+            return False
+        t0 = float(base[i0][3])
+        pts = [(lon, lat, elev, float(t) - t0)
+               for lon, lat, elev, t in base[i0:i1 + 1]]
+        span = float(pts[-1][3])
+        meta = dict(self.full_meta)
+        meta["speeds"] = list(self.full_meta.get("speeds", [])[i0:i1 + 1])
+        # 切片后的里程/爬升按脚本重算，不再对齐整条轨迹的 KML 元数据
+        meta["distance_m"] = 0.0
+        meta["elev_gain_m"] = 0.0
+        meta["total_wall_s"] = span
+        meta["total_active_s"] = span
+        meta["when_span_s"] = span
+        begin_ms = int(float(self.full_meta.get("begin_ms", 0) or 0))
+        meta["begin_ms"] = begin_ms + int(t0 * 1000)
+        meta["end_ms"] = meta["begin_ms"] + int(span * 1000)
+        self.subrange = (i0, i1)
+        self.sub_start_s = t0
+        self.segments = None          # 分段切割点基于整条轨迹，切片后失效
+        self._derive(pts, meta)
+        self.hr_recompute()
+        self._hr_jit = None
+        self._hr_cache = None
+        return True
+
+    def clear_subrange(self) -> None:
+        """从子轨迹切回完整轨迹。"""
+        self.subrange = None
+        self.sub_start_s = 0.0
+        self.segments = None
+        self._derive(self.full_points, self.full_meta)
+        self.hr_recompute()
+        self._hr_jit = None
+        self._hr_cache = None
 
     def set_size(self, width: int, height: int):
         """改变画布尺寸时重新计算投影，保持预览与输出一致。"""

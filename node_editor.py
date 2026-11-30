@@ -167,7 +167,126 @@ class NodeMarkItem(QGraphicsEllipseItem):
                         "双击：切换标签左右\n左键单击：删除")
 
 
-class NodeEditorDialog(QDialog):
+class _MapLayerMixin:
+    """瓦片底图：把高德瓦片按投影坐标铺到 scene 里（节点编辑器 / 子轨迹选区共用）。"""
+
+    def _init_map_layer(self):
+        self._map_tiles = {}
+        self._map_base_z = None
+        self._map_zoom_current = None
+        self._map_gcj_offset = (0.0, 0.0)
+        self._tile_timer = QTimer(self)
+        self._tile_timer.setSingleShot(True)
+        self._tile_timer.timeout.connect(self._refresh_map_tiles)
+
+    # ── 地图层（复用 SegmentDialog 逻辑）──
+
+    def _build_map_layer(self):
+        r = self.renderer
+        pts = r.points
+        if not pts:
+            return
+        lons = [p[0] for p in pts]
+        lats = [p[1] for p in pts]
+        lon_min, lon_max = min(lons), max(lons)
+        lat_min, lat_max = min(lats), max(lats)
+        glons, glats = [], []
+        for lo, la in ((lon_min, lat_min), (lon_min, lat_max),
+                       (lon_max, lat_min), (lon_max, lat_max)):
+            glo, gla = _wgs84_to_gcj02(lo, la)
+            glons.append(glo)
+            glats.append(gla)
+        glon0, glon1 = min(glons), max(glons)
+        span_lon = max(1e-6, glon1 - glon0)
+        z = int(math.log2(2048.0 * 360.0 / (256.0 * span_lon)))
+        self._map_base_z = max(3, min(17, z))
+        c_lon = (lon_min + lon_max) / 2
+        c_lat = (lat_min + lat_max) / 2
+        g_lon, g_lat = _wgs84_to_gcj02(c_lon, c_lat)
+        self._map_gcj_offset = (g_lon - c_lon, g_lat - c_lat)
+        self._refresh_map_tiles()
+
+    def _refresh_map_tiles(self):
+        if self._map_base_z is None or self.renderer is None:
+            return
+        m = self.view.transform().m11()
+        if m <= 0:
+            return
+        z_target = self._map_base_z + max(0, int(math.floor(math.log2(max(m, 1e-6)))))
+        z_target = max(self._map_base_z, min(18, z_target))
+        vis_poly = self.view.mapToScene(self.view.viewport().rect())
+        vis = vis_poly.boundingRect()
+        inv = getattr(self.renderer._project, "inverse", None)
+        if inv is None:
+            return
+        corners = [(vis.left(), vis.top()), (vis.right(), vis.top()),
+                   (vis.left(), vis.bottom()), (vis.right(), vis.bottom())]
+        wgs_pts = [inv(x, y) for x, y in corners]
+        w_lons = [p[0] for p in wgs_pts]
+        w_lats = [p[1] for p in wgs_pts]
+        glons, glats = [], []
+        for lo, la in ((min(w_lons), min(w_lats)), (min(w_lons), max(w_lats)),
+                       (max(w_lons), min(w_lats)), (max(w_lons), max(w_lats))):
+            glo, gla = _wgs84_to_gcj02(lo, la)
+            glons.append(glo)
+            glats.append(gla)
+        glon0, glon1 = min(glons), max(glons)
+        glat0, glat1 = min(glats), max(glats)
+        # 该 z 下覆盖可见 GCJ bbox 的瓦片范围
+        def _tile_range(zz):
+            tx_a, ty_a = _lonlat_to_webmerc_px(glon0, glat1, zz)
+            tx_b, ty_b = _lonlat_to_webmerc_px(glon1, glat0, zz)
+            return (int(tx_a // 256), int(tx_b // 256),
+                    int(ty_a // 256), int(ty_b // 256))
+
+        tx0, tx1, ty0, ty1 = _tile_range(z_target)
+        # 瓦片预算保护：逐级降低 zoom 直到瓦片数在预算内，避免底图整块消失
+        while (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 and z_target > 3:
+            z_target -= 1
+            tx0, tx1, ty0, ty1 = _tile_range(z_target)
+        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64:
+            return
+        for key, it in list(self._map_tiles.items()):
+            if key[0] != z_target:
+                self.scene.removeItem(it)
+                del self._map_tiles[key]
+        self._map_zoom_current = z_target
+        off_lon, off_lat = self._map_gcj_offset
+        r = self.renderer
+        for tx in range(tx0, tx1 + 1):
+            for ty in range(ty0, ty1 + 1):
+                key = (z_target, tx, ty)
+                if key in self._map_tiles:
+                    continue
+                t = _fetch_tile(z_target, tx, ty)
+                if t is None:
+                    continue
+                pix = QPixmap()
+                buf = BytesIO()
+                t.save(buf, format="PNG")
+                pix.loadFromData(buf.getvalue(), "PNG")
+                gcj_lon_l, gcj_lat_t = _webmerc_px_to_lonlat(tx * 256, ty * 256, z_target)
+                gcj_lon_r, gcj_lat_b = _webmerc_px_to_lonlat((tx + 1) * 256, (ty + 1) * 256, z_target)
+                w_lon_l = gcj_lon_l - off_lon
+                w_lon_r = gcj_lon_r - off_lon
+                w_lat_t = gcj_lat_t - off_lat
+                w_lat_b = gcj_lat_b - off_lat
+                sx0, sy0 = r._project(w_lon_l, w_lat_t)
+                sx1, sy1 = r._project(w_lon_r, w_lat_b)
+                item = QGraphicsPixmapItem(pix)
+                item.setPos(sx0, sy0)
+                # 非均匀缩放（同 SegmentDialog）：纵向按投影后高度缩放，
+                # 否则瓦片纵向拉高 1/cos(lat) 倍导致相邻瓦片对不齐
+                tr = QTransform()
+                tr.scale(max(sx1 - sx0, 1e-6) / 256.0,
+                         max(sy1 - sy0, 1e-6) / 256.0)
+                item.setTransform(tr)
+                item.setZValue(-1)
+                self.scene.addItem(item)
+                self._map_tiles[key] = item
+
+
+class NodeEditorDialog(QDialog, _MapLayerMixin):
     """关键节点编辑器：JSON 输入 + 右键点击轨迹添加 + 地图背景。
 
     - 数据模型：nodes = [(name, lon, lat, side), ...]，side = "left"/"right"
@@ -189,13 +308,7 @@ class NodeEditorDialog(QDialog):
         self._node_color = QColor(int(nc[0]), int(nc[1]), int(nc[2]))
 
         # 动态瓦片地图状态（复用 SegmentDialog 逻辑）
-        self._map_tiles = {}
-        self._map_base_z = None
-        self._map_zoom_current = None
-        self._map_gcj_offset = (0.0, 0.0)
-        self._tile_timer = QTimer(self)
-        self._tile_timer.setSingleShot(True)
-        self._tile_timer.timeout.connect(self._refresh_map_tiles)
+        self._init_map_layer()
 
         lay = QVBoxLayout(self)
         tip = QLabel("滚轮缩放 · 方向键平移 · **右键点击轨迹添加节点** · "
@@ -323,112 +436,6 @@ class NodeEditorDialog(QDialog):
         for it in (self._node_items + getattr(self, "_end_items", [])
                    + getattr(self, "_arrow_items", [])):
             it.setScale(inv)
-
-    # ── 地图层（复用 SegmentDialog 逻辑）──
-
-    def _build_map_layer(self):
-        r = self.renderer
-        pts = r.points
-        if not pts:
-            return
-        lons = [p[0] for p in pts]
-        lats = [p[1] for p in pts]
-        lon_min, lon_max = min(lons), max(lons)
-        lat_min, lat_max = min(lats), max(lats)
-        glons, glats = [], []
-        for lo, la in ((lon_min, lat_min), (lon_min, lat_max),
-                       (lon_max, lat_min), (lon_max, lat_max)):
-            glo, gla = _wgs84_to_gcj02(lo, la)
-            glons.append(glo)
-            glats.append(gla)
-        glon0, glon1 = min(glons), max(glons)
-        span_lon = max(1e-6, glon1 - glon0)
-        z = int(math.log2(2048.0 * 360.0 / (256.0 * span_lon)))
-        self._map_base_z = max(3, min(17, z))
-        c_lon = (lon_min + lon_max) / 2
-        c_lat = (lat_min + lat_max) / 2
-        g_lon, g_lat = _wgs84_to_gcj02(c_lon, c_lat)
-        self._map_gcj_offset = (g_lon - c_lon, g_lat - c_lat)
-        self._refresh_map_tiles()
-
-    def _refresh_map_tiles(self):
-        if self._map_base_z is None or self.renderer is None:
-            return
-        m = self.view.transform().m11()
-        if m <= 0:
-            return
-        z_target = self._map_base_z + max(0, int(math.floor(math.log2(max(m, 1e-6)))))
-        z_target = max(self._map_base_z, min(18, z_target))
-        vis_poly = self.view.mapToScene(self.view.viewport().rect())
-        vis = vis_poly.boundingRect()
-        inv = getattr(self.renderer._project, "inverse", None)
-        if inv is None:
-            return
-        corners = [(vis.left(), vis.top()), (vis.right(), vis.top()),
-                   (vis.left(), vis.bottom()), (vis.right(), vis.bottom())]
-        wgs_pts = [inv(x, y) for x, y in corners]
-        w_lons = [p[0] for p in wgs_pts]
-        w_lats = [p[1] for p in wgs_pts]
-        glons, glats = [], []
-        for lo, la in ((min(w_lons), min(w_lats)), (min(w_lons), max(w_lats)),
-                       (max(w_lons), min(w_lats)), (max(w_lons), max(w_lats))):
-            glo, gla = _wgs84_to_gcj02(lo, la)
-            glons.append(glo)
-            glats.append(gla)
-        glon0, glon1 = min(glons), max(glons)
-        glat0, glat1 = min(glats), max(glats)
-        # 该 z 下覆盖可见 GCJ bbox 的瓦片范围
-        def _tile_range(zz):
-            tx_a, ty_a = _lonlat_to_webmerc_px(glon0, glat1, zz)
-            tx_b, ty_b = _lonlat_to_webmerc_px(glon1, glat0, zz)
-            return (int(tx_a // 256), int(tx_b // 256),
-                    int(ty_a // 256), int(ty_b // 256))
-
-        tx0, tx1, ty0, ty1 = _tile_range(z_target)
-        # 瓦片预算保护：逐级降低 zoom 直到瓦片数在预算内，避免底图整块消失
-        while (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64 and z_target > 3:
-            z_target -= 1
-            tx0, tx1, ty0, ty1 = _tile_range(z_target)
-        if (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64:
-            return
-        for key, it in list(self._map_tiles.items()):
-            if key[0] != z_target:
-                self.scene.removeItem(it)
-                del self._map_tiles[key]
-        self._map_zoom_current = z_target
-        off_lon, off_lat = self._map_gcj_offset
-        r = self.renderer
-        for tx in range(tx0, tx1 + 1):
-            for ty in range(ty0, ty1 + 1):
-                key = (z_target, tx, ty)
-                if key in self._map_tiles:
-                    continue
-                t = _fetch_tile(z_target, tx, ty)
-                if t is None:
-                    continue
-                pix = QPixmap()
-                buf = BytesIO()
-                t.save(buf, format="PNG")
-                pix.loadFromData(buf.getvalue(), "PNG")
-                gcj_lon_l, gcj_lat_t = _webmerc_px_to_lonlat(tx * 256, ty * 256, z_target)
-                gcj_lon_r, gcj_lat_b = _webmerc_px_to_lonlat((tx + 1) * 256, (ty + 1) * 256, z_target)
-                w_lon_l = gcj_lon_l - off_lon
-                w_lon_r = gcj_lon_r - off_lon
-                w_lat_t = gcj_lat_t - off_lat
-                w_lat_b = gcj_lat_b - off_lat
-                sx0, sy0 = r._project(w_lon_l, w_lat_t)
-                sx1, sy1 = r._project(w_lon_r, w_lat_b)
-                item = QGraphicsPixmapItem(pix)
-                item.setPos(sx0, sy0)
-                # 非均匀缩放（同 SegmentDialog）：纵向按投影后高度缩放，
-                # 否则瓦片纵向拉高 1/cos(lat) 倍导致相邻瓦片对不齐
-                tr = QTransform()
-                tr.scale(max(sx1 - sx0, 1e-6) / 256.0,
-                         max(sy1 - sy0, 1e-6) / 256.0)
-                item.setTransform(tr)
-                item.setZValue(-1)
-                self.scene.addItem(item)
-                self._map_tiles[key] = item
 
     # ── 节点编辑 ──
 
@@ -574,3 +581,270 @@ class NodeEditorDialog(QDialog):
     def result_nodes(self):
         """确定时调用：返回编辑后的节点列表（含标签方向）。"""
         return list(self.nodes)
+
+
+# ─────────────────────── 子轨迹选区对话框 ───────────────────────
+
+def _fmt_km(m: float) -> str:
+    return f"{m / 1000.0:.2f} km"
+
+
+def _fmt_secs(s: float) -> str:
+    s = max(0, int(round(s)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+class SegmentPickView(QGraphicsView):
+    """选区视图：滚轮缩放、方向键平移、左键点轨迹设起点/终点、右键清除。"""
+
+    def __init__(self, scene, dlg):
+        super().__init__(scene)
+        self.dlg = dlg
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setRenderHint(QPainter.Antialiasing)
+        self.setBackgroundBrush(QBrush(QColor(0x10, 0x10, 0x18)))
+        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
+
+    def wheelEvent(self, ev):
+        f = 1.15 if ev.angleDelta().y() > 0 else 1 / 1.15
+        self.scale(f, f)
+        self.dlg._update_marker_scale()
+        self.dlg._tile_timer.start(150)
+        ev.accept()
+
+    def keyPressEvent(self, ev):
+        step = max(40, int(self.viewport().width() * 0.08))
+        vstep = max(40, int(self.viewport().height() * 0.08))
+        hb, vb = self.horizontalScrollBar(), self.verticalScrollBar()
+        key = ev.key()
+        if key == Qt.Key_Left:
+            hb.setValue(hb.value() - step)
+        elif key == Qt.Key_Right:
+            hb.setValue(hb.value() + step)
+        elif key == Qt.Key_Up:
+            vb.setValue(vb.value() - vstep)
+        elif key == Qt.Key_Down:
+            vb.setValue(vb.value() + vstep)
+        else:
+            super().keyPressEvent(ev)
+            return
+        self.dlg._tile_timer.start(150)
+        ev.accept()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.dlg._tile_timer.start(150)
+
+    def mousePressEvent(self, ev):
+        sp = self.mapToScene(ev.pos())
+        if ev.button() == Qt.LeftButton:
+            self.dlg.handle_click(sp)
+            ev.accept()
+        elif ev.button() == Qt.RightButton:
+            self.dlg.clear_selection()
+            ev.accept()
+        else:
+            super().mousePressEvent(ev)
+
+
+class TrackSegmentDialog(QDialog, _MapLayerMixin):
+    """在地图上圈出要单独出片的轨迹片段。
+
+    交互：左键点轨迹 → 设起点；再点一次 → 设终点（自动按先后排序）；
+    已有完整选区时再点一次 = 重新开始圈。右键 / 「清除」按钮清空选区。
+    滚轮缩放、方向键平移。
+    """
+
+    def __init__(self, renderer: Renderer, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("子轨迹选区 — 只导出选中的轨迹片段")
+        self.resize(1100, 800)
+        self.renderer = renderer
+        self.start_idx: int | None = None
+        self.end_idx: int | None = None
+        self._init_map_layer()
+
+        lay = QVBoxLayout(self)
+        self.lbl_tip = QLabel(
+            "左键点击轨迹 → 设起点，再点一次 → 设终点；右键清除选区。"
+            "滚轮缩放 / 方向键平移。")
+        self.lbl_tip.setWordWrap(True)
+        lay.addWidget(self.lbl_tip)
+
+        self.scene = QGraphicsScene()
+        self.view = SegmentPickView(self.scene, self)
+        lay.addWidget(self.view, 1)
+
+        self.lbl_info = QLabel()
+        self.lbl_info.setWordWrap(True)
+        lay.addWidget(self.lbl_info)
+
+        row = QHBoxLayout()
+        btn_clear = QPushButton("清除选区")
+        btn_clear.clicked.connect(self.clear_selection)
+        row.addWidget(btn_clear)
+        row.addStretch()
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._on_ok)
+        bb.rejected.connect(self.reject)
+        row.addWidget(bb)
+        lay.addLayout(row)
+
+        self._marker_items = []
+        self._build_scene()
+        self._update_info()
+
+    # ── 场景 ──
+
+    def _build_scene(self):
+        r = self.renderer
+        self.scene.setSceneRect(0, 0, r.width, r.height)
+        path = QPainterPath()
+        for i, (x, y) in enumerate(r.base_projected):
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        outline = QGraphicsPathItem(path)
+        op = QPen(QColor(0, 0, 0, 120), 6)
+        op.setCosmetic(True)
+        outline.setPen(op)
+        self.scene.addItem(outline)
+        line = QGraphicsPathItem(path)
+        uc = r.unvisited_color
+        pen = QPen(QColor(uc[0], uc[1], uc[2], 220), 3)
+        pen.setCosmetic(True)
+        line.setPen(pen)
+        line.setZValue(3)
+        self.scene.addItem(line)
+        # 选区高亮（默认空路径）
+        self._hl_item = QGraphicsPathItem(QPainterPath())
+        hpen = QPen(QColor(255, 90, 90, 240), 6)
+        hpen.setCosmetic(True)
+        self._hl_item.setPen(hpen)
+        self._hl_item.setZValue(6)
+        self.scene.addItem(self._hl_item)
+        # 整条轨迹起终点
+        if len(r.base_projected) >= 2:
+            for (px, py), color in ((r.base_projected[0], r.start_color),
+                                    (r.base_projected[-1], r.end_color)):
+                dot = QGraphicsEllipseItem(px - 5, py - 5, 10, 10)
+                dot.setBrush(QBrush(QColor(*color)))
+                dot.setPen(QPen(QColor(255, 255, 255, 220), 2))
+                dot.setZValue(4)
+                self.scene.addItem(dot)
+        self.view.fitInView(self.scene.sceneRect().adjusted(-40, -40, 40, 40),
+                            Qt.KeepAspectRatio)
+        self._update_marker_scale()
+        self._build_map_layer()
+
+    def _update_marker_scale(self):
+        m = self.view.transform().m11()
+        inv = 1.0 / m if m > 0 else 1.0
+        for it in self._marker_items:
+            it.setScale(inv)
+
+    # ── 选区 ──
+
+    def _snap_index(self, scene_pos) -> int:
+        """吸附最近的轨迹点（屏幕 60px 内），无则 -1。"""
+        r = self.renderer
+        m = self.view.transform().m11()
+        thr2 = (60.0 / m if m > 0 else 60.0) ** 2
+        best, bd = -1, float("inf")
+        for i, (x, y) in enumerate(r.base_projected):
+            d2 = (x - scene_pos.x()) ** 2 + (y - scene_pos.y()) ** 2
+            if d2 < bd:
+                bd, best = d2, i
+        return best if (best >= 0 and bd <= thr2) else -1
+
+    def handle_click(self, scene_pos) -> None:
+        idx = self._snap_index(scene_pos)
+        if idx < 0:
+            self.lbl_tip.setText("没点中轨迹 — 请点击轨迹线附近（60 像素内）。")
+            return
+        if self.start_idx is None or self.end_idx is not None:
+            # 空选区 / 已完整 → 重新开始
+            self.start_idx, self.end_idx = idx, None
+        else:
+            if idx == self.start_idx:
+                self.lbl_tip.setText("终点不能和起点是同一个点，请再点远一些。")
+                return
+            a, b = self.start_idx, idx
+            self.start_idx, self.end_idx = (a, b) if a < b else (b, a)
+        self._refresh_selection()
+        self._update_info()
+
+    def clear_selection(self) -> None:
+        self.start_idx = self.end_idx = None
+        self._refresh_selection()
+        self._update_info()
+
+    def _refresh_selection(self) -> None:
+        r = self.renderer
+        for it in self._marker_items:
+            self.scene.removeItem(it)
+        self._marker_items = []
+        path = QPainterPath()
+        if self.start_idx is not None:
+            i0 = self.start_idx
+            i1 = self.end_idx if self.end_idx is not None else i0
+            pts = r.base_projected[i0:i1 + 1]
+            for k, (x, y) in enumerate(pts):
+                if k == 0:
+                    path.moveTo(x, y)
+                else:
+                    path.lineTo(x, y)
+            # 起点 / 终点标记 + 标签
+            for i, color, text in ((i0, (60, 220, 120), "起点"),
+                                   (i1, (255, 80, 80), "终点")):
+                if self.end_idx is None and text == "终点":
+                    continue
+                x, y = r.base_projected[i]
+                dot = QGraphicsEllipseItem(x - 7, y - 7, 14, 14)
+                dot.setBrush(QBrush(QColor(*color)))
+                dot.setPen(QPen(QColor(255, 255, 255, 235), 2))
+                dot.setZValue(12)
+                self.scene.addItem(dot)
+                self._marker_items.append(dot)
+                tag = QGraphicsTextItem()
+                tag.setHtml(
+                    f'<span style="background:rgba(0,0,0,185);color:#fff;'
+                    f'font-size:9pt;">&nbsp;{text} {_fmt_km(r.cum_dist[i])}'
+                    f'&nbsp;</span>')
+                tag.setPos(x + 10, y - 26)
+                tag.setZValue(13)
+                self.scene.addItem(tag)
+                self._marker_items.append(tag)
+        self._hl_item.setPath(path)
+        self._update_marker_scale()
+
+    def _update_info(self) -> None:
+        r = self.renderer
+        if self.start_idx is None:
+            self.lbl_info.setText("尚未选择轨迹片段。")
+            return
+        i0 = self.start_idx
+        i1 = self.end_idx if self.end_idx is not None else i0
+        dist = r.cum_dist[i1] - r.cum_dist[i0]
+        ascent = max(0.0, r.cum_ascent[i1] - r.cum_ascent[i0])
+        dur = r.cum_time[i1] - r.cum_time[i0]
+        self.lbl_info.setText(
+            f"起点 {_fmt_km(r.cum_dist[i0])}（T+{_fmt_secs(r.cum_time[i0])}） → "
+            f"终点 {_fmt_km(r.cum_dist[i1])}（T+{_fmt_secs(r.cum_time[i1])}）　|　"
+            f"片段：{_fmt_km(dist)} · 爬升 {ascent:.0f} m · 时长 {_fmt_secs(dur)}")
+
+    def _on_ok(self) -> None:
+        if self.start_idx is None or self.end_idx is None:
+            QMessageBox.information(self, "提示", "请先在轨迹上点出起点和终点。")
+            return
+        self.accept()
+
+    def result_range(self) -> tuple[int, int] | None:
+        """确定时调用：返回 (起点下标, 终点下标)；未选完返回 None。"""
+        if self.start_idx is None or self.end_idx is None:
+            return None
+        return (self.start_idx, self.end_idx)
+

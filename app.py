@@ -52,7 +52,7 @@ from dashboard_skia import (hr_hit_regions, hr_move_element, hr_scale_element,
                             hr_snap_guides)
 import hud_style as HS
 from appearance_dialog import AppearanceDialog
-from node_editor import NodeEditorDialog
+from node_editor import NodeEditorDialog, TrackSegmentDialog
 
 # ─────────────────────── 工程文件 & 全局设置 持久化 ───────────────────────
 # 全局 settings.json 存放在系统用户配置目录（Windows: %APPDATA%\KmlPath），
@@ -2561,6 +2561,12 @@ class MainWindow(QMainWindow):
         self.current_kml_path: Path | None = None
         # 当前工程文件路径（None = 未保存的新工程）
         self.current_project_path: Path | None = None
+        # 子轨迹：只导出选中片段（每个工程目前一段，数据结构留多段冗余）
+        self._sub_mode: bool = False          # True = 画布正在编辑子轨迹
+        self._sub_range: tuple[int, int] | None = None   # 选中片段（点下标，含两端）
+        self._sub_layout: dict | None = None  # 子轨迹自己的仪表盘布局
+        self._full_layout: dict | None = None # 编辑子轨迹期间暂存的完整轨迹布局
+        self._sub_tracks: list[dict] = []     # 工程里保存的子轨迹条目
         # 工程是否有未保存的改动（拖拽/改参数/改节点/改分段等置 True）
         self._project_dirty: bool = False
         # 分段帧率（分段编辑的时间网格，每秒多少帧；与输出视频帧率独立）
@@ -2834,6 +2840,8 @@ class MainWindow(QMainWindow):
         """
         if self.renderer is None:
             return
+        if self._sub_mode:
+            return   # 子轨迹布局只存工程文件，不覆盖共享样式/默认仪表盘
         cfg = HS.capture_style(self.renderer)
         if self.current_kml_path:
             cfg["key_nodes_kml"] = self.current_kml_path.name
@@ -2948,6 +2956,32 @@ class MainWindow(QMainWindow):
         pf.addRow("", self.lbl_frames)
         layout.addWidget(pg)
 
+        # 子轨迹：只导出选中的轨迹片段（地图/海拔图/统计都只覆盖该段）
+        subg = QGroupBox("子轨迹（只导出选中片段）")
+        subl = QVBoxLayout(subg)
+        self.btn_sub_pick = QPushButton("✂️ 子轨迹选区…")
+        self.btn_sub_pick.setToolTip(
+            "在地图上点出起点/终点，只为这一段轨迹生成视频\n"
+            "总览地图、主地图、海拔图、里程爬升等只显示该段")
+        self.btn_sub_pick.clicked.connect(self._choose_sub_track)
+        self.lbl_sub_status = QLabel("未选择子轨迹")
+        self.lbl_sub_status.setWordWrap(True)
+        self.btn_sub_edit = QPushButton("编辑子轨迹布局")
+        self.btn_sub_edit.setCheckable(True)
+        self.btn_sub_edit.setEnabled(False)
+        self.btn_sub_edit.setToolTip(
+            "子轨迹有自己的仪表盘布局：切换后调整的样式/位置只影响子轨迹，\n"
+            "切回完整轨迹布局不受影响")
+        self.btn_sub_edit.toggled.connect(self._on_sub_edit_toggled)
+        self.btn_sub_clear = QPushButton("清除子轨迹")
+        self.btn_sub_clear.setEnabled(False)
+        self.btn_sub_clear.clicked.connect(self._clear_sub_track)
+        subl.addWidget(self.btn_sub_pick)
+        subl.addWidget(self.lbl_sub_status)
+        subl.addWidget(self.btn_sub_edit)
+        subl.addWidget(self.btn_sub_clear)
+        layout.addWidget(subg)
+
         # 外观与仪表配置入口（与短视频仪表盘共用同一个窗口，非模态）
         self.btn_appearance = QPushButton("🎨 外观与仪表配置…")
         self.btn_appearance.setToolTip(
@@ -2976,6 +3010,7 @@ class MainWindow(QMainWindow):
 
         dock.setWidget(w)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self._update_sub_ui()
 
     def _update_frames_label(self, *_):
         segs = self.renderer.segments if self.renderer is not None else None
@@ -3066,6 +3101,195 @@ class MainWindow(QMainWindow):
         else:
             self.lbl_seg_status.setText("未设置（点「分段设置」填写截止时间）")
         self._update_frames_label()
+
+    # ── 子轨迹：只导出选中的轨迹片段 ──
+    # 子轨迹有独立的仪表盘布局（位置/样式/数据项），随工程单独保存；
+    # 渲染时 Renderer 已切成该段点集，地图/海拔图/统计天然只覆盖该段。
+
+    def _choose_sub_track(self):
+        """在地图上圈出子轨迹，确定后自动切到子轨迹布局。"""
+        if self.renderer is None:
+            QMessageBox.information(self, "提示", "请先加载 KML 轨迹")
+            return
+        if self._sub_mode:
+            self.btn_sub_edit.setChecked(False)   # 先回完整轨迹再选区
+        dlg = TrackSegmentDialog(self.renderer, self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        rng = dlg.result_range()
+        if not rng:
+            return
+        self._sub_range = rng
+        self._sub_layout = None       # 新选区 → 布局重新从完整轨迹复制
+        self._sub_tracks = []
+        if self.btn_sub_edit.isChecked():
+            self._enter_sub_mode()
+        else:
+            self.btn_sub_edit.setChecked(True)    # 触发 toggled → 进入子轨迹
+        self._mark_dirty()
+
+    def _on_sub_edit_toggled(self, checked: bool):
+        if self.renderer is None:
+            return
+        if checked:
+            if not self._sub_range:
+                self.btn_sub_edit.blockSignals(True)
+                self.btn_sub_edit.setChecked(False)
+                self.btn_sub_edit.blockSignals(False)
+                return
+            self._enter_sub_mode()
+        else:
+            self._leave_sub_mode()
+        self._mark_dirty()
+
+    def _clear_sub_track(self):
+        if self._sub_mode:
+            self.btn_sub_edit.setChecked(False)   # 先切回完整轨迹
+        self._sub_range = None
+        self._sub_layout = None
+        self._sub_tracks = []
+        self._update_sub_ui()
+        self._mark_dirty()
+
+    def _enter_sub_mode(self):
+        """切到子轨迹：渲染器只加载该段点集，并套用子轨迹自己的布局。"""
+        if self.renderer is None or not self._sub_range:
+            return
+        if not self._sub_mode:
+            self._full_layout = self._collect_layout()
+        self._sub_mode = True
+        layout = self._sub_layout or self._sub_layout_from_full(
+            self._full_layout or {})
+        self._sub_layout = layout
+        self._reload_with(layout, self._sub_range)
+        self._update_sub_ui()
+
+    def _leave_sub_mode(self):
+        """切回完整轨迹：先把子轨迹布局存进工程数据，再恢复原布局。"""
+        if not self._sub_mode:
+            return
+        self._sub_layout = self._collect_layout()
+        self._sub_tracks = ([{"range": list(self._sub_range),
+                              "layout": self._sub_layout}]
+                            if self._sub_range else [])
+        self._sub_mode = False
+        self._reload_with(self._full_layout or {}, None)
+        self._update_sub_ui()
+
+    def _reload_with(self, data: dict, subrange):
+        """按给定布局数据重建画布；subrange 非空时只加载该段轨迹。"""
+        path = self.current_kml_path
+        if path is None:
+            return
+        self._loading = True
+        try:
+            if data:
+                self._apply_state_to_gui(data)
+            self._load_kml(path, subrange)
+            if data:
+                self._apply_state_dict(data)
+        finally:
+            self._loading = False
+        self._reset_undo_baseline()
+        self._update_sub_ui()
+
+    def _sub_layout_from_full(self, full: dict) -> dict:
+        """子轨迹初始布局：复制完整轨迹布局，去掉与该段无关的配置。"""
+        data = {k: (list(v) if isinstance(v, list) else v)
+                for k, v in full.items() if k not in ("sub_tracks", "sub_track")}
+        data["segments"] = None       # 分段切割点基于整条轨迹，切片后失效
+        data["key_nodes"] = self._nodes_in_range(full.get("key_nodes") or [])
+        # 投影按选中片段重算，轨迹回到「自适应铺满画布」的默认位置
+        data["trajectory"] = {"offset": [0.0, 0.0], "scale": 1.0}
+        return data
+
+    def _nodes_in_range(self, nodes) -> list:
+        """只保留落在选中片段范围内的关键节点。"""
+        r = self.renderer
+        if r is None or not self._sub_range:
+            return [tuple(n) for n in nodes]
+        i0, i1 = self._sub_range
+        bp = r.base_projected
+        keep = []
+        for n in nodes:
+            try:
+                lon, lat = float(n[1]), float(n[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            x, y = r._project(lon, lat)
+            best, bd = 0, float("inf")
+            for i, (px, py) in enumerate(bp):
+                d2 = (px - x) ** 2 + (py - y) ** 2
+                if d2 < bd:
+                    bd, best = d2, i
+            if i0 <= best <= i1:
+                keep.append(tuple(n))
+        return keep
+
+    def _update_sub_ui(self):
+        """刷新子轨迹分组里的状态文字与按钮可用性。"""
+        rng = self._sub_range
+        self.btn_sub_edit.setEnabled(bool(rng))
+        self.btn_sub_clear.setEnabled(bool(rng))
+        # 按钮勾选状态始终与「是否正在编辑子轨迹」一致（换工程/清空时对齐）
+        if self.btn_sub_edit.isChecked() != self._sub_mode:
+            self.btn_sub_edit.blockSignals(True)
+            self.btn_sub_edit.setChecked(self._sub_mode)
+            self.btn_sub_edit.blockSignals(False)
+        if not rng:
+            self.lbl_sub_status.setText("未选择子轨迹")
+            return
+        r = self.renderer
+        if r is not None and r.subrange:
+            dist, asc = r.cum_dist[-1], r.cum_ascent[-1]
+        elif r is not None:
+            i0, i1 = rng
+            dist = r.cum_dist[i1] - r.cum_dist[i0]
+            asc = r.cum_ascent[i1] - r.cum_ascent[i0]
+        else:
+            dist = asc = 0.0
+        mode = "正在编辑子轨迹布局" if self._sub_mode else "当前是完整轨迹布局"
+        self.lbl_sub_status.setText(
+            f"已选片段：{dist / 1000:.2f} km · 爬升 {asc:.0f} m\n{mode}")
+
+    def _sub_timecode(self) -> str:
+        """子轨迹起点在「完整轨迹视频」时间轴上的位置：第几分几秒第几帧。
+
+        导入剪辑软件后按这个时间码把子轨迹视频对到原片位置。
+        """
+        r = self.renderer
+        if r is None or r.subrange is None:
+            return ""
+        fps = max(1, self.spin_fps.value())
+        full_span = float((r.full_meta or {}).get("when_span_s", 0.0) or 0.0)
+        t0 = float(r.sub_start_s)
+        layout = self._full_layout or {}
+        segs = layout.get("segments") or {}
+        cuts = [float(c) for c in (segs.get("cuts") or [])]
+        durs = [float(d) for d in (segs.get("durations") or [])]
+        play = 0.0
+        if durs and len(durs) == len(cuts) + 1 and full_span > 0:
+            # 完整轨迹成片按分段时长播放：先算出该段起点落在第几秒
+            n = len(r.full_points)
+            bounds = [0.0] + cuts + [1.0]
+            times = [float(r.full_points[max(0, min(n - 1, int(round(b * (n - 1)))))][3])
+                     for b in bounds]
+            for k, dur in enumerate(durs):
+                if t0 >= times[k + 1]:
+                    play += dur
+                    continue
+                span_k = times[k + 1] - times[k]
+                frac = 0.0 if span_k <= 0 else (t0 - times[k]) / span_k
+                play += dur * max(0.0, min(1.0, frac))
+                break
+        elif full_span > 0:
+            # 未分段：完整轨迹按 1:10 压缩成片，按比例折算
+            play = t0 / full_span * max(1.0, full_span / 10.0)
+        total = int(round(play * fps))
+        mm = total // (60 * fps)
+        ss = (total // fps) % 60
+        ff = total % fps
+        return f"第{mm}分{ss:02d}秒{ff:02d}帧"
 
     # ── 外观与仪表配置（与短视频仪表盘共用同一个窗口）──
     def get_renderer(self):
@@ -3441,6 +3665,12 @@ class MainWindow(QMainWindow):
             self._loading = False
         self.current_project_path = None
         self._project_dirty = True
+        self._sub_mode = False
+        self._sub_range = None
+        self._sub_layout = None
+        self._full_layout = None
+        self._sub_tracks = []
+        self._update_sub_ui()
         self._update_title()
         self.statusBar().showMessage(
             "新工程已创建（未保存）— 建议点「保存」存为 .kmlproj", 5000)
@@ -3509,6 +3739,16 @@ class MainWindow(QMainWindow):
             self._loading = False
         self.current_project_path = path
         self._project_dirty = False
+        # 子轨迹条目（含独立布局）：恢复后默认仍停在完整轨迹布局
+        subs = [t for t in (data.get("sub_tracks") or [])
+                if isinstance(t, dict) and t.get("range")]
+        self._sub_mode = False
+        self._full_layout = None
+        self._sub_tracks = subs
+        self._sub_range = (tuple(int(v) for v in subs[0]["range"])
+                           if subs else None)
+        self._sub_layout = (dict(subs[0].get("layout") or {}) if subs else None)
+        self._update_sub_ui()
         self._update_title()
         self._add_recent_project(path)
         self.statusBar().showMessage(f"已打开工程：{path.name}", 5000)
@@ -3750,10 +3990,13 @@ class MainWindow(QMainWindow):
             return True
         return False   # Cancel
 
-    def _load_kml(self, path: Path):
+    def _load_kml(self, path: Path, subrange=None):
         self.current_kml_path = path
         w, h = self._cw, self._ch
         self.renderer = Renderer(path, width=w, height=h)
+        if subrange:
+            # 只加载选中片段：之后的统计/地图/海拔图都按该段重算
+            self.renderer.set_subrange(*subrange)
         # 外观与仪表：把共享窗口当前值整份套到新渲染器（含地图/尺寸）
         self.appearance_dlg.apply_values_to(self.renderer)
         self.renderer.preview_idx = -1.0
@@ -3859,7 +4102,13 @@ class MainWindow(QMainWindow):
         if self.current_kml_path is None:
             return
         try:
-            self._load_kml(self.current_kml_path)
+            if self._sub_mode:
+                # 子轨迹模式：按完整轨迹布局重新派生一份子轨迹布局，保留选区
+                full = self._full_layout or self._collect_layout()
+                self._sub_layout = self._sub_layout_from_full(full)
+                self._reload_with(self._sub_layout, self._sub_range)
+            else:
+                self._load_kml(self.current_kml_path)
         except Exception as e:
             QMessageBox.warning(self, "警告", f"重置失败:\n{e}")
             return
@@ -3964,6 +4213,13 @@ class MainWindow(QMainWindow):
         if not start_dir:
             start_dir = str(Path.home() / "Desktop")
         default_name = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mov"
+        if self._sub_mode and self._sub_range:
+            # 子轨迹：文件名带上它在完整轨迹成片里的起始位置（分:秒:帧），
+            # 导入剪辑软件后按这个时间码对齐原片
+            stem = (self.current_kml_path.stem
+                    if self.current_kml_path else "轨迹")
+            tc = self._sub_timecode()
+            default_name = f"{stem}_子轨迹_{tc}.mov" if tc else f"{stem}_子轨迹.mov"
         out_str, _ = QFileDialog.getSaveFileName(
             self, "保存视频",
             str(Path(start_dir) / default_name),
@@ -4028,8 +4284,8 @@ class MainWindow(QMainWindow):
 
     # ── 会话保存 ──
 
-    def _collect_project_data(self):
-        """收集当前会话的全部渲染状态 → 工程数据 dict。"""
+    def _collect_layout(self):
+        """收集当前画布（完整轨迹或子轨迹）的全部渲染状态 → 工程数据 dict。"""
         data = {
             "version": 1,
             "kml_path": (str(self.current_kml_path)
@@ -4247,6 +4503,27 @@ class MainWindow(QMainWindow):
                            "scale": self.map_item._s}
         return data
 
+    def _collect_project_data(self):
+        """工程数据 = 完整轨迹布局 + 子轨迹条目（含子轨迹自己的布局）。
+
+        编辑子轨迹时当前画布就是子轨迹布局，另存进 sub_tracks[0]，
+        完整轨迹布局用进入子轨迹前的快照，互不覆盖。
+        """
+        layout = self._collect_layout()
+        if self._sub_mode:
+            full = dict(self._full_layout or {})
+            full["kml_path"] = layout.get("kml_path")
+            full["canvas"] = layout.get("canvas")
+            full["sub_tracks"] = ([{"range": list(self._sub_range),
+                                    "layout": layout}]
+                                  if self._sub_range else [])
+            return full
+        layout["sub_tracks"] = [
+            {"range": list(t.get("range") or []),
+             "layout": dict(t.get("layout") or {})}
+            for t in self._sub_tracks if t.get("range")]
+        return layout
+
     def _save_current(self):
         """即时持久化当前工程：
         - 已保存工程（current_project_path 非空）→ 写盘到 .kmlproj
@@ -4262,7 +4539,7 @@ class MainWindow(QMainWindow):
         else:
             self._mark_dirty()
         # 公共外观设置 + 上次长视频仪表盘完整配置，供下次新建工程继承
-        if self.renderer is not None:
+        if self.renderer is not None and not self._sub_mode:
             data = self._collect_project_data()
             save_style_defaults(data)
             HS.save_dashboard_defaults("long", data)
@@ -4281,7 +4558,7 @@ class MainWindow(QMainWindow):
         self.settings["default_canvas"] = [self._cw, self._ch]
         save_global_settings(self.settings)
         # 公共外观设置 + 上次长视频仪表盘完整配置，供下次新建工程继承
-        if self.renderer is not None:
+        if self.renderer is not None and not self._sub_mode:
             data = self._collect_project_data()
             save_style_defaults(data)
             HS.save_dashboard_defaults("long", data)
