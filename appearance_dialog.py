@@ -141,7 +141,7 @@ DEFAULTS = {
     "hr_heart_dx": 0.0, "hr_heart_dy": 0.0,
     "hr_label_dx": 0.0, "hr_label_dy": 0.0,
     "hr_value_dx": 0.0, "hr_value_dy": 0.0,
-    "hr_value_size": 28, "hr_unit_size": 9.5,
+    "hr_value_size": 28,
     "hr_label_color": (147, 160, 180),
     # 尺寸 / 缩放 / 地图（不属于共享样式，只随工程保存）
     "panel_scale": 1.0, "trajectory_scale": 1.0, "slope_gauge_size": 140.0,

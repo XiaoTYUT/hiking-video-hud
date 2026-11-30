@@ -253,10 +253,17 @@ def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
     c.drawImage(layer, int(round(lx)), int(round(ly)))
 
     value_px = max(8, int(round(24 * s)))
+    # 数值统一右对齐到同一列：右边缘取各行「标签宽 + 间距 + 数值宽」的最大值，
+    # 位数变化时数值右边缘不跳动
+    label_x = pad + 16 * s
+    gap = 10 * s
+    val_ws = [_text_w(row[1], value_px) for row in rows]
+    right_x = max(label_x + widths[i] + gap + val_ws[i]
+                  for i in range(len(rows)))
     for i, (_label, value, color) in enumerate(rows):
-        x = pad + 16 * s
         y = pad + PANEL_TOP_PAD * s + i * PANEL_ROW_H * s
-        _dtext(c, value, x + widths[i] + 10 * s, y - 6 * s, value_px, _c(color))
+        _dtext(c, value, right_x, y - 6 * s, value_px, _c(color),
+               align="right")
     if moved:
         c.restore()
     return _to_pil(surf), int(round(pad))
@@ -784,7 +791,6 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0,
     style = getattr(r, "hr_card_style", "pulse")
     label_size = float(r.hr_label_size)
     value_size = float(r.hr_value_size)
-    unit_size = float(r.hr_unit_size)
     parts = {}
 
     if style == "ecg":
@@ -801,21 +807,17 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0,
         vx = pw - 14.0 * k + float(r.hr_value_dx) * k
         vy = 26.0 * k + float(r.hr_value_dy) * k
         vpx = max(8, int(round(value_size * k)))
-        upx = max(8, int(round(unit_size * k)))
         zpx = max(8, int(round(10.0 * k)))
-        uy = 56.0 * k + float(r.hr_value_dy) * k
-        zy = 68.0 * k + float(r.hr_value_dy) * k
+        zy = 58.0 * k + float(r.hr_value_dy) * k
         vt = f"{hr:.0f}"
         vw = _text_w(vt, vpx, True)
-        uw = _text_w("bpm", upx)
         zw = _text_w(HR_ZONE_NAMES[hr_zone_index(hr, r.hr_max)], zpx, True)
-        vh, uh, zh = _text_h(vpx, True), _text_h(upx), _text_h(zpx, True)
+        vh, zh = _text_h(vpx, True), _text_h(zpx, True)
         parts["value"] = {
             "text": vt, "x": vx, "y": vy, "px": vpx,
-            "unit_x": vx, "unit_y": uy, "unit_px": upx,
             "zone_y": zy, "zone_px": zpx,
-            "rect": (min(vx - vw, vx - uw, vx - zw), vy,
-                     vx, max(vy + vh, uy + uh, zy + zh)),
+            "rect": (min(vx - vw, vx - zw), vy,
+                     vx, max(vy + vh, zy + zh)),
         }
         return k, parts
 
@@ -834,17 +836,12 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0,
     vy = (54.0 + label_size * 1.2 + float(r.hr_value_dy)) * k
     vpx = max(8, int(round(value_size * k)))
     vt = f"{hr:.0f}"
-    vw = _text_w(vt, vpx, True)
     vh = _text_h(vpx, True)
-    upx = max(8, int(round(unit_size * k)))
-    ux = vx + vw + 5.0 * k
-    uy = vy + value_size * 0.72 * k
-    uw, uh = _text_w("bpm", upx), _text_h(upx)
+    # 数值右对齐到固定槽位（按三位数宽度），位数变化时右边缘不跳动
+    slot = _text_w("888", vpx, True)
     parts["value"] = {
-        "text": vt, "x": vx, "y": vy, "px": vpx,
-        "unit_x": ux, "unit_y": uy, "unit_px": upx,
-        "rect": (min(vx, ux), vy, max(vx + vw, ux + uw),
-                 max(vy + vh, uy + uh)),
+        "text": vt, "x": vx, "y": vy, "px": vpx, "slot": slot,
+        "rect": (vx, vy, vx + slot, vy + vh),
     }
 
     # 心跳：固定节拍、固定幅度（不随心率/速度变化）
@@ -1016,9 +1013,7 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0,
               label_col)
         _dtext(c, value["text"], value["x"], value["y"], value["px"],
                _c(zc), bold=True, align="right", outline=black, ow=stroke)
-        _text(c, "bpm", value["unit_x"], value["unit_y"], value["unit_px"],
-              label_col, align="right")
-        _text(c, HR_ZONE_NAMES[zone], value["unit_x"], value["zone_y"],
+        _text(c, HR_ZONE_NAMES[zone], value["x"], value["zone_y"],
               value["zone_px"], _c(zc), bold=True, align="right",
               outline=_c((0, 0, 0, 160)), ow=stroke)
 
@@ -1047,13 +1042,12 @@ def render_heart_rgba(r, idx_f: float, hr_time=None, scale: float = 1.0,
         # 2) 中心心形（固定幅度跳动）
         c.drawPath(_heart_path(cx, cy, heart["scale"]), _fill(_c(zc)))
 
-        # 3) 可独立布局的「实时心率」+ 数值 + bpm
+        # 3) 可独立布局的「实时心率」+ 数值（右对齐，无单位）
         label_col = _c(tuple(r.hr_label_color), 235)
         _text(c, label["text"], label["x"], label["y"], label["px"],
               label_col)
-        _dtext(c, value["text"], value["x"], value["y"], value["px"],
-               _c(zc), bold=True, outline=black, ow=stroke)
-        _text(c, "bpm", value["unit_x"], value["unit_y"], value["unit_px"],
-              label_col)
+        _dtext(c, value["text"], value["x"] + value["slot"], value["y"],
+               value["px"], _c(zc), bold=True, align="right",
+               outline=black, ow=stroke)
 
     return _to_pil(surf)

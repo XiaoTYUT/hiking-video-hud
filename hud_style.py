@@ -112,7 +112,6 @@ STYLE_GROUPS = [
         ("hr_value_size", "数值字号", "num", 6, 100, 1, 1),
         ("hr_value_dx", "数值 X 偏移", "num", -300, 300, 1, 1),
         ("hr_value_dy", "数值 Y 偏移", "num", -300, 300, 1, 1),
-        ("hr_unit_size", "单位字号", "num", 3, 40, 0.5, 1),
         ("hr_label_color", "标签颜色", "color"),
     ]),
 ]
