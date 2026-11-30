@@ -847,9 +847,9 @@ def hr_element_layout(r, hr: float, beats: float, scale: float = 1.0):
     u = _beat_phase(r, beats, hr)
     env = _beat_env(u)
     cx = (84.0 + float(r.hr_heart_dx)) * k
-    cy = (86.0 + float(r.hr_heart_dy) - 1.5 * env) * k
+    cy = (86.0 + float(r.hr_heart_dy) - 2.6 * env) * k
     hs = (0.80 * k * float(r.hr_heart_scale) / 100.0
-          * (1.0 + 0.09 * env))
+          * (1.0 + 0.16 * env))
     bounds = _heart_path(cx, cy, hs).getBounds()
     parts["heart"] = {
         "cx": cx, "cy": cy, "scale": hs,

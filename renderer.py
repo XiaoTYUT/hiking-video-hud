@@ -2301,7 +2301,9 @@ class Renderer:
         """
         saved = self._apply_render_scale(render_scale)
         saved_beat = (self._hr_beat_hz, self._hr_compress)
-        self._hr_beat_hz = min(1.2, max(0.35, 0.28 * float(fps)))
+        # 视觉节拍：按帧率自适应（每拍约 2.4 帧，相位单调前进不会「倒转」），
+        # 上限 2.6Hz 让常用帧率跳得够快，下限 1.2Hz 保证极低帧率也不至于慢吞吞。
+        self._hr_beat_hz = min(2.6, max(1.2, 0.42 * float(fps)))
         self._hr_compress = self._time_compress_ratio(duration_s)
         try:
             return self._render_video_inner(out_path, fps, duration_s,
