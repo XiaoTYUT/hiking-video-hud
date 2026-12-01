@@ -3253,7 +3253,7 @@ class MainWindow(QMainWindow):
             f"已选片段：{dist / 1000:.2f} km · 爬升 {asc:.0f} m\n{mode}")
 
     def _sub_timecode(self) -> str:
-        """子轨迹起点在「完整轨迹视频」时间轴上的位置：第几分几秒第几帧。
+        """子轨迹起点在「完整轨迹视频」时间轴上的位置，格式 03m54s00f。
 
         导入剪辑软件后按这个时间码把子轨迹视频对到原片位置。
         """
@@ -3289,7 +3289,7 @@ class MainWindow(QMainWindow):
         mm = total // (60 * fps)
         ss = (total // fps) % 60
         ff = total % fps
-        return f"第{mm}分{ss:02d}秒{ff:02d}帧"
+        return f"{mm:02d}m{ss:02d}s{ff:02d}f"
 
     # ── 外观与仪表配置（与短视频仪表盘共用同一个窗口）──
     def get_renderer(self):
@@ -4214,12 +4214,11 @@ class MainWindow(QMainWindow):
             start_dir = str(Path.home() / "Desktop")
         default_name = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mov"
         if self._sub_mode and self._sub_range:
-            # 子轨迹：文件名带上它在完整轨迹成片里的起始位置（分:秒:帧），
-            # 导入剪辑软件后按这个时间码对齐原片
-            stem = (self.current_kml_path.stem
-                    if self.current_kml_path else "轨迹")
+            # 子轨迹：时间戳命名与完整仪表盘一致，末尾追加该段在完整轨迹
+            # 成片里的起始位置（分:秒:帧），导入剪辑软件后按它对齐原片
             tc = self._sub_timecode()
-            default_name = f"{stem}_子轨迹_{tc}.mov" if tc else f"{stem}_子轨迹.mov"
+            if tc:
+                default_name = default_name[:-4] + f"_{tc}.mov"
         out_str, _ = QFileDialog.getSaveFileName(
             self, "保存视频",
             str(Path(start_dir) / default_name),
