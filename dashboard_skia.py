@@ -178,6 +178,53 @@ def _panel_bg(w: float, h: float, rx: float, color, alpha: int):
     return img
 
 
+_PANEL_PEAK_CACHE = {}   # 面板字段 → 整条时间轴最宽数值字符串
+
+
+def _panel_peak_values(r):
+    """各字段在整条时间轴上可能出现的最宽数值字符串。
+
+    累计量（爬升/里程/耗时）单调递增，终值即最宽；海拔取元数据极值，
+    坡度按物理裁剪 ±60% 取常数。用于把数值右边缘提前钉死在最宽位置，
+    运行时位数变化（如 59m59s → 1h00m00s）不会让整列左右跳动。
+    """
+    ascent = getattr(r, "cum_ascent", None) or []
+    dist = getattr(r, "cum_dist", None) or []
+    pace = getattr(r, "pace_s", None) or []
+    key = (id(r), id(ascent), len(ascent), id(dist), len(dist),
+           id(pace), len(pace),
+           round(float(getattr(r, "total_active_s", 0.0) or 0.0), 3),
+           round(float(getattr(r, "total_wall_s", 0.0) or 0.0), 3),
+           round(float(getattr(r, "elev_min", 0.0) or 0.0), 3),
+           round(float(getattr(r, "elev_max", 0.0) or 0.0), 3))
+    hit = _PANEL_PEAK_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    def num(attr):
+        try:
+            return float(getattr(r, attr, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    peak = {
+        "当前海拔": [f"{num('elev_min'):.0f} m", f"{num('elev_max'):.0f} m"],
+        "当前坡度": ["+60%", "-60%"],     # compute_slope_pct 物理裁剪 ±60%
+        "累计爬升": [f"{float(ascent[-1]):.1f} m"] if ascent else [],
+        "已行里程": [f"{float(dist[-1]) / 1000.0:.2f} km"] if dist else [],
+        "当前配速": [format_pace(None)],
+        "运动耗时": [format_duration(num("total_active_s"))],
+        "总耗时": [format_duration(num("total_wall_s"))],
+    }
+    slowest = max((float(v) for v in pace if v and v > 0), default=None)
+    if slowest:
+        peak["当前配速"].append(format_pace(slowest))
+    if len(_PANEL_PEAK_CACHE) > 32:
+        _PANEL_PEAK_CACHE.clear()
+    _PANEL_PEAK_CACHE[key] = peak
+    return peak
+
+
 def _panel_labels(s: float, labels, widths):
     """标签文字层（透明底），按字号缓存；内容偏移时整层一次绘制。
 
@@ -253,11 +300,17 @@ def render_panel_rgba(r, ascent: float, dist_km: float, elapsed: float,
     c.drawImage(layer, int(round(lx)), int(round(ly)))
 
     value_px = max(8, int(round(24 * s)))
-    # 数值统一右对齐到同一列：右边缘取各行「标签宽 + 间距 + 数值宽」的最大值，
-    # 位数变化时数值右边缘不跳动
+    # 数值统一右对齐到同一列：右边缘按「整条时间轴可能出现的最宽数值」
+    # 提前算好并钉死，位数变化时（59m59s → 1h00m00s 等）不会整体右移。
     label_x = pad + 16 * s
     gap = 10 * s
-    val_ws = [_text_w(row[1], value_px) for row in rows]
+    peak = _panel_peak_values(r)
+    val_ws = []
+    for label, value, _color in rows:
+        w = _text_w(value, value_px)
+        for sample in peak.get(label, ()):
+            w = max(w, _text_w(sample, value_px))
+        val_ws.append(w)
     right_x = max(label_x + widths[i] + gap + val_ws[i]
                   for i in range(len(rows)))
     for i, (_label, value, color) in enumerate(rows):
