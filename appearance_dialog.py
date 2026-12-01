@@ -115,7 +115,7 @@ DEFAULTS = {
     "elev_inner_dx": 0.0, "elev_inner_dy": 0.0, "elev_inner_scale": 100.0,
     "ring_inner_dx": 0.0, "ring_inner_dy": 0.0, "ring_inner_scale": 100.0,
     "trajectory_width": 16, "node_font_size": 41, "node_radius": 8,
-    "node_text_alpha_pct": 100,
+    "node_text_alpha_pct": 100, "node_scale_with_track": True,
     "position_style": "donkey", "position_size": 48,
     "unvisited_color": (180, 100, 255), "visited_color": (255, 70, 70),
     "start_color": (100, 240, 120), "end_color": (240, 80, 80),

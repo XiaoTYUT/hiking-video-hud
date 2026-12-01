@@ -40,6 +40,7 @@ STYLE_GROUPS = [
         ("node_font_size", "节点字号", "num", 8, 140, 1, 0),
         ("node_text_alpha_pct", "节点文字不透明度", "num", 0, 100, 1, 0),
         ("node_radius", "节点大小", "num", 2, 60, 1, 0),
+        ("node_scale_with_track", "节点随轨迹缩放", "bool"),
         ("position_style", "位置标记", "combo", ["dot", "donkey"]),
         ("position_size", "驴头大小", "num", 16, 800, 2, 0),
         ("unvisited_color", "未走颜色", "color"),

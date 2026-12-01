@@ -1001,7 +1001,10 @@ class Renderer:
         self.trajectory_width: int = 16         # 轨迹基础线宽（未走段；已走段 = +1px）
         self.node_font_size: int = 41           # 关键节点名称字号（粗体）
         self.node_text_alpha_pct: float = 100.0  # 关键节点文字不透明度 0-100%
-        self.node_radius: float = 8.0           # 关键节点圆点半径（px，随轨迹缩放）
+        self.node_radius: float = 8.0           # 关键节点圆点半径（px）
+        # 关键节点是否随轨迹一起缩放：False = 放大轨迹时节点圆点/字号保持不变
+        # 默认 True 与旧工程表现一致（旧工程没有这个键，读出来仍是 True）
+        self.node_scale_with_track: bool = True
         # 轨迹上的实时位置标记：donkey 驴头（恒正立，最顶层）/ dot 红点光晕
         self.position_style: str = "donkey"
         self.position_size: float = 48.0        # 驴头高度（px，随轨迹缩放）
@@ -1591,10 +1594,13 @@ class Renderer:
                           outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
                           fill=color + (255,))
 
-        # 2b) 关键节点（彩色圆点 + 半透明黑底条白字标签，随轨迹缩放）
+        # 2b) 关键节点（彩色圆点 + 半透明黑底条白字标签）
+        #     默认随轨迹缩放；关闭「节点随轨迹缩放」后改用固定倍率，
+        #     放大轨迹时圆点与字号保持原大小
         if self.key_nodes:
-            node_r = max(1, int(round(self.node_radius * ts * ss)))
-            node_font = load_font(max(9, int(round(self.node_font_size * ts * ss))))
+            nts = ts if getattr(self, "node_scale_with_track", True) else 1.0
+            node_r = max(1, int(round(self.node_radius * nts * ss)))
+            node_font = load_font(max(9, int(round(self.node_font_size * nts * ss))))
             node_rgb = self.node_color + (255,)
             text_a = _pct_alpha(self.node_text_alpha_pct)
             for name, nx, ny, side in self.get_node_projected():
@@ -1603,14 +1609,14 @@ class Renderer:
                           fill=node_rgb)
                 # 标签：半透明黑底条(胶囊) + 白字，任何背景下高对比
                 # 方向按节点设置：靠右时文字从圆点右侧起排，靠左时整体贴到圆点左侧
-                ty = ny - 22 * ts * ss
+                ty = ny - 22 * nts * ss
                 tb = d.textbbox((0, 0), name, font=node_font)
-                pad_x, pad_y = 6 * ts * ss, 4 * ts * ss
+                pad_x, pad_y = 6 * nts * ss, 4 * nts * ss
                 if side == NODE_SIDE_LEFT:
-                    x1 = nx - (self.node_radius + 4) * ts * ss   # 标签右边缘让开圆点
+                    x1 = nx - (self.node_radius + 4) * nts * ss   # 标签右边缘让开圆点
                     tx = x1 - (tb[2] - tb[0]) - pad_x
                 else:
-                    tx = nx + (self.node_radius + 4) * ts * ss
+                    tx = nx + (self.node_radius + 4) * nts * ss
                 x0, y0 = tx + tb[0] - pad_x, ty + tb[1] - pad_y
                 x1, y1 = tx + tb[2] + pad_x, ty + tb[3] + pad_y
                 bar_h = y1 - y0

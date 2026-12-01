@@ -3331,7 +3331,7 @@ class MainWindow(QMainWindow):
         if attr in ("start_color", "end_color"):
             self._refresh_start_end_dots()
         if attr in ("node_radius", "node_font_size", "node_text_alpha_pct",
-                    "node_color"):
+                    "node_color", "node_scale_with_track"):
             self._rebuild_node_items()
         if attr in ("position_style", "position_size"):
             self._rebuild_position_preview()
@@ -3384,6 +3384,9 @@ class MainWindow(QMainWindow):
 
     def _on_preview_scaled(self, kind: str, value: float):
         """画布组件被拖动/滚轮缩放后：把最新数值回填共享外观窗口。"""
+        if kind == "trajectory":
+            # 轨迹缩放变了：同步节点的反向补偿（关闭「节点随轨迹缩放」时生效）
+            self._apply_node_scale_compensation()
         self.appearance_dlg.refresh_from_renderer()
 
     def _any_preview_on(self) -> bool:
@@ -3469,6 +3472,7 @@ class MainWindow(QMainWindow):
         for it in getattr(self, "_node_items", []):
             self.scene.removeItem(it)
         self._node_items = []
+        self._node_scale_items = []      # [(item, 缩放锚点)] 供反向补偿用
         if self.renderer is None or self.trajectory_item is None:
             return
         node_c = QColor(*self.renderer.node_color)
@@ -3480,6 +3484,7 @@ class MainWindow(QMainWindow):
             name, lon, lat = node[0], node[1], node[2]
             side = node_side(node)
             x, y = self.renderer._project(lon, lat)
+            # 圆点
             dot = QGraphicsEllipseItem(x - node_r, y - node_r,
                                        2 * node_r, 2 * node_r, self.trajectory_item)
             dot.setBrush(QBrush(node_c))
@@ -3517,9 +3522,27 @@ class MainWindow(QMainWindow):
             label.setPos(tx - lb.left(), y - 22 - lb.top())
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
+            # 三个图元都以「圆点中心」为缩放锚点：关闭「节点随轨迹缩放」时
+            # 统一按 1/轨迹缩放反向补偿，圆点与字号固定在原大小，位置仍跟随轨迹
+            # 文字项的锚点要换算到它自己的局部坐标（局部原点 = label.pos()）
+            dot.setTransformOriginPoint(x, y)
+            bg.setTransformOriginPoint(x, y)
+            label.setTransformOriginPoint(x - label.pos().x(), y - label.pos().y())
+            self._node_scale_items.extend([dot, bg, label])
             self._node_items.extend([dot, bg, label])
+        self._apply_node_scale_compensation()
         self._rebuild_position_preview()
         self.scene.update()
+
+    def _apply_node_scale_compensation(self):
+        """「节点随轨迹缩放」关闭时，抵消轨迹缩放对节点圆点/字号的影响。"""
+        if self.renderer is None or self.trajectory_item is None:
+            return
+        s = self.trajectory_item.scale()
+        inv = (1.0 / s) if (s > 1e-6 and
+                            not getattr(self.renderer, "node_scale_with_track", True)) else 1.0
+        for it in getattr(self, "_node_scale_items", []):
+            it.setScale(inv)
 
     def _rebuild_position_preview(self):
         """主画布上的实时位置标记预览（驴头/红点光晕）。
@@ -4298,6 +4321,8 @@ class MainWindow(QMainWindow):
                             if self.renderer else 8.0),
             "node_text_alpha_pct": (self.renderer.node_text_alpha_pct
                                     if self.renderer else 100.0),
+            "node_scale_with_track": (self.renderer.node_scale_with_track
+                                      if self.renderer else True),
             "position_style": (self.renderer.position_style
                                if self.renderer else "donkey"),
             "position_size": (self.renderer.position_size
