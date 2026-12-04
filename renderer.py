@@ -2426,6 +2426,33 @@ class Renderer:
     def _render_video_inner(self, out_path: Path, fps: int, duration_s: int,
                             progress_cb=None, workers: int = 0,
                             max_duration_s: int = 0) -> Path:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            frames_dir = Path(tmpdir) / "frames"
+            frames_dir.mkdir()
+
+            self._render_frames_to(frames_dir, fps, duration_s, progress_cb,
+                                   workers, max_duration_s)
+
+            cmd = [
+                _ffmpeg_exe(), "-y",
+                "-framerate", str(fps),
+                "-i", str(frames_dir / "frame_%05d.png"),
+                "-r", str(fps),          # 强制输出帧率，避免剪映/Pr 用默认 24fps 重读
+                "-c:v", "png",
+                "-compression_level", "1",   # 默认 zlib 级别封装过慢；1 级体积略增、封装耗时约减半
+                "-pix_fmt", "rgba",
+                str(out_path),
+            ]
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                print(result.stderr, file=sys.stderr)
+                raise RuntimeError("ffmpeg failed")
+        return out_path
+
+    def _render_frames_to(self, frames_dir: Path, fps: int, duration_s: int,
+                          progress_cb=None, workers: int = 0,
+                          max_duration_s: int = 0) -> int:
+        """把整条时间线的帧渲染成 PNG 序列（单视频与分件导出共用）。"""
         # 越界预警：超出画布的轨迹在视频中会被裁剪，提前写入日志暴露问题
         x0, y0, x1, y1 = self.get_bounds()
         if x0 < 0 or y0 < 0 or x1 > self.width or y1 > self.height:
@@ -2456,40 +2483,76 @@ class Renderer:
         if workers <= 0:
             workers = os.cpu_count() or 2
         workers = max(1, min(workers, total_frames))
-        with tempfile.TemporaryDirectory() as tmpdir:
-            frames_dir = Path(tmpdir) / "frames"
-            frames_dir.mkdir()
 
-            # spawn 子进程有固定启动开销(~2-3s)，帧太少时并行反而更慢（实测阈值约 60 帧）
-            if workers == 1 or total_frames <= 64:
-                for f in range(total_frames):
-                    frame = self.render_frame(
-                        idx_list[f], hr_time=hr_times[f] if hr_times else None,
-                        beat_time=beat_times[f])
-                    # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
-                    frame.save(frames_dir / f"frame_{f:05d}.png", compress_level=1)
+        # spawn 子进程有固定启动开销(~2-3s)，帧太少时并行反而更慢（实测阈值约 60 帧）
+        if workers == 1 or total_frames <= 64:
+            for f in range(total_frames):
+                frame = self.render_frame(
+                    idx_list[f], hr_time=hr_times[f] if hr_times else None,
+                    beat_time=beat_times[f])
+                # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
+                frame.save(frames_dir / f"frame_{f:05d}.png", compress_level=1)
+                if progress_cb is not None:
+                    progress_cb(f + 1, total_frames)
+        else:
+            self._render_frames_parallel(
+                idx_list, frames_dir, total_frames, workers, progress_cb,
+                hr_times=hr_times, beat_times=beat_times)
+        return total_frames
+
+    def render_parts(self, out_dir: Path, parts, fps: int, duration_s: int,
+                     progress_cb=None, workers: int = 0,
+                     render_scale: int = 1,
+                     max_duration_s: int = 0) -> List[Path]:
+        """分件导出：按组件区域裁剪出多个透明 MOV（一帧只渲染一次）。
+
+        parts: [(文件名主干, (x, y, w, h)), ...]，坐标是 1× 画布像素；
+        render_scale 与整片一致，裁剪坐标在内部按倍率放大。
+        """
+        saved = self._apply_render_scale(render_scale)
+        saved_beat = (self._hr_beat_hz, self._hr_compress)
+        self._hr_beat_hz = min(2.6, max(1.2, 0.42 * float(fps)))
+        self._hr_compress = self._time_compress_ratio(duration_s)
+        ss = int(getattr(self, "_ss", 1) or 1)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        outputs: List[Path] = []
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                frames_dir = Path(tmpdir) / "frames"
+                frames_dir.mkdir()
+                total = self._render_frames_to(frames_dir, fps, duration_s,
+                                               progress_cb, workers,
+                                               max_duration_s)
+                for stem, rect in parts:
                     if progress_cb is not None:
-                        progress_cb(f + 1, total_frames)
-            else:
-                self._render_frames_parallel(
-                    idx_list, frames_dir, total_frames, workers, progress_cb,
-                    hr_times=hr_times, beat_times=beat_times)
-
-            cmd = [
-                _ffmpeg_exe(), "-y",
-                "-framerate", str(fps),
-                "-i", str(frames_dir / "frame_%05d.png"),
-                "-r", str(fps),          # 强制输出帧率，避免剪映/Pr 用默认 24fps 重读
-                "-c:v", "png",
-                "-compression_level", "1",   # 默认 zlib 级别封装过慢；1 级体积略增、封装耗时约减半
-                "-pix_fmt", "rgba",
-                str(out_path),
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                print(result.stderr, file=sys.stderr)
-                raise RuntimeError("ffmpeg failed")
-        return out_path
+                        progress_cb(total, total)   # 顺带检测取消标志
+                    x, y, w, h = (int(round(float(v) * ss)) for v in rect)
+                    cx = max(0, min(self.width - 2, x))
+                    cy = max(0, min(self.height - 2, y))
+                    cw = max(2, min(self.width - cx, w))
+                    ch = max(2, min(self.height - cy, h))
+                    out_path = out_dir / f"{stem}.mov"
+                    cmd = [
+                        _ffmpeg_exe(), "-y",
+                        "-framerate", str(fps),
+                        "-i", str(frames_dir / "frame_%05d.png"),
+                        "-vf", f"crop={cw}:{ch}:{cx}:{cy}",
+                        "-r", str(fps),
+                        "-c:v", "png",
+                        "-compression_level", "1",
+                        "-pix_fmt", "rgba",
+                        str(out_path),
+                    ]
+                    result = subprocess.run(cmd, capture_output=True, text=True)
+                    if result.returncode != 0:
+                        print(result.stderr, file=sys.stderr)
+                        raise RuntimeError(f"ffmpeg failed: {stem}")
+                    outputs.append(out_path)
+        finally:
+            self._hr_beat_hz, self._hr_compress = saved_beat
+            self._restore_render_scale(saved)
+        return outputs
 
     def _render_frames_parallel(self, idx_list, frames_dir: Path,
                                 total_frames: int, workers: int,

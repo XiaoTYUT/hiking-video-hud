@@ -1471,6 +1471,47 @@ class RenderWorker(QThread):
             self.failed.emit(str(e))
 
 
+class PartsExportWorker(QThread):
+    """分件导出：一次渲染，按组件区域裁出多个透明 MOV。"""
+    progress = pyqtSignal(int, int)
+    finished_ok = pyqtSignal(str, list)      # (输出文件夹, 文件列表)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, renderer: Renderer, out_dir: Path, parts: list,
+                 fps: int, duration_s: int, render_scale: int = 1,
+                 max_duration_s: int = 0):
+        super().__init__()
+        self.renderer = renderer
+        self.out_dir = Path(out_dir)
+        self.parts = parts
+        self.fps = fps
+        self.duration_s = duration_s
+        self.render_scale = max(1, int(render_scale or 1))
+        self.max_duration_s = max(0, int(max_duration_s or 0))
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            def _cb(done, total):
+                self.progress.emit(done, total)
+                if self._cancel:
+                    raise _RenderCancelled()
+            outs = self.renderer.render_parts(
+                self.out_dir, self.parts, self.fps, self.duration_s,
+                progress_cb=_cb,
+                render_scale=self.render_scale,
+                max_duration_s=self.max_duration_s)
+            self.finished_ok.emit(str(self.out_dir), [str(p) for p in outs])
+        except _RenderCancelled:
+            self.cancelled.emit()
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 # ─────────────────────── 分段视频设置对话框 ───────────────────────
 
 class SegmentView(QGraphicsView):
@@ -2595,6 +2636,7 @@ class MainWindow(QMainWindow):
         self.ring_item: ProgressRingItem | None = None
         self.heart_item: HeartCardItem | None = None
         self.worker: RenderWorker | None = None
+        self.parts_worker: PartsExportWorker | None = None
 
         # 全局设置（仅窗口级状态：最近工程列表 / 视频输出目录 / 默认画布 / 上次工程路径）
         self.settings = load_global_settings()
@@ -2969,6 +3011,14 @@ class MainWindow(QMainWindow):
         pf.addRow("输出倍率", self.combo_render_scale)
         pf.addRow("输出尺寸", self.lbl_out_size)
         pf.addRow("", self.lbl_frames)
+        # 分件导出：当前显示的每个组件各出一个透明 MOV，放进时间戳文件夹
+        self.btn_export_parts = QPushButton("🧩 分件导出（各组件单独视频）")
+        self.btn_export_parts.setToolTip(
+            "把当前显示出来的轨迹、地图、数据面板、坡度仪、海拔图、进度环、心率卡\n"
+            "各自裁成一个透明 MOV（尺寸 = 组件在画布上的实际占位 × 输出倍率），\n"
+            "全部放进所选目录下以时间戳命名的新文件夹")
+        self.btn_export_parts.clicked.connect(self.on_export_parts)
+        pf.addRow("", self.btn_export_parts)
         layout.addWidget(pg)
 
         # 子轨迹：只导出选中的轨迹片段（地图/海拔图/统计都只覆盖该段）
@@ -4401,6 +4451,7 @@ class MainWindow(QMainWindow):
         self._last_save_dir = str(out_path.parent)
 
         self.btn_render.setEnabled(False)
+        self.btn_export_parts.setEnabled(False)
         self.btn_abort.setEnabled(True)          # 渲染中允许终止
         self.progress.setValue(0)
         fps = self.spin_fps.value()
@@ -4421,6 +4472,11 @@ class MainWindow(QMainWindow):
 
     def _on_abort_render(self):
         """用户点击「终止」：置标志 + 立即禁用按钮防重复点击，等待 worker 取消回调。"""
+        if self.parts_worker is not None:
+            self.btn_abort.setEnabled(False)
+            self.btn_abort.setText("终止中…")
+            self.parts_worker.cancel()
+            return
         if self.worker is None:
             return
         self.btn_abort.setEnabled(False)
@@ -4431,12 +4487,14 @@ class MainWindow(QMainWindow):
         self.btn_abort.setEnabled(False)
         self.btn_abort.setText("⛔ 终止")
         self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
         self.view.setEnabled(True)
         self.statusBar().showMessage("⛔ 渲染已终止")
 
     def _on_render_done(self, path: str):
         self.btn_abort.setEnabled(False)
         self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
         self.view.setEnabled(True)
         self.progress.setValue(100)
         size_mb = Path(path).stat().st_size / 1024 / 1024
@@ -4447,9 +4505,147 @@ class MainWindow(QMainWindow):
     def _on_render_fail(self, err: str):
         self.btn_abort.setEnabled(False)
         self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
         self.view.setEnabled(True)
         self.statusBar().showMessage("❌ 渲染失败")
         QMessageBox.critical(self, "渲染失败", err)
+
+    # ── 分件导出（当前显示的组件各出一个透明 MOV）──
+
+    def _collect_part_rects(self, r) -> list:
+        """当前显示组件在 1× 画布上的裁剪区域 [(文件名, (x, y, w, h)), ...]。"""
+        cw, ch = float(r.width), float(r.height)
+
+        def clip(x, y, w, h, pad=0.0):
+            x0, y0 = max(0.0, x - pad), max(0.0, y - pad)
+            x1, y1 = min(cw, x + w + pad), min(ch, y + h + pad)
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                return None
+            return (x0, y0, x1 - x0, y1 - y0)
+
+        parts = []
+        # 轨迹：包围盒 + 当前位置标记/节点标签的余量
+        bx0, by0, bx1, by1 = r.get_bounds()
+        ts = max(0.25, float(r.trajectory_scale))
+        pad = max(24.0, r.position_size * ts * 0.75,
+                  r.node_font_size * ts * 1.5)
+        box = clip(bx0, by0, bx1 - bx0, by1 - by0, pad)
+        if box:
+            parts.append(("01_轨迹", box))
+        # 地图导航
+        if r.show_map:
+            size = float(r.map_size) * float(r.map_scale)
+            box = clip(r.map_pos[0], r.map_pos[1], size, size)
+            if box:
+                parts.append(("02_地图导航", box))
+        # 数据面板（背景条向外扩的部分也要包含）
+        pad = float(r.panel_bg_pad) * float(r.panel_scale)
+        box = clip(r.panel_pos[0], r.panel_pos[1],
+                   _panel_span_w(r), _panel_span_h(r), pad)
+        if box:
+            parts.append(("03_数据面板", box))
+        # 动态坡度仪
+        if r.show_slope_gauge:
+            gw, gh = gauge_footprint(r.gauge_style, r.slope_gauge_size)
+            box = clip(r.slope_gauge_pos[0], r.slope_gauge_pos[1], gw, gh)
+            if box:
+                parts.append(("04_坡度仪", box))
+        # 海拔一览图
+        if r.show_elev_profile:
+            box = clip(r.elev_profile_pos[0], r.elev_profile_pos[1],
+                       r.elev_profile_w, r.elev_profile_h)
+            if box:
+                parts.append(("05_海拔图", box))
+        # 进度环
+        if r.show_progress_ring:
+            rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
+            box = clip(r.progress_ring_pos[0], r.progress_ring_pos[1], rw, rh)
+            if box:
+                parts.append(("06_进度环", box))
+        # 心率卡
+        if r.show_heart_card:
+            box = clip(r.hr_card_pos[0], r.hr_card_pos[1],
+                       r.hr_card_w, r.hr_card_h)
+            if box:
+                parts.append(("07_心率卡", box))
+        return parts
+
+    def on_export_parts(self):
+        """选目录 → 建时间戳文件夹 → 把当前显示的组件各导出一个透明 MOV。"""
+        if self.renderer is None:
+            return
+        start_dir = self._last_save_dir
+        if not start_dir or not Path(start_dir).is_dir():
+            start_dir = QStandardPaths.writableLocation(
+                QStandardPaths.DesktopLocation) or str(Path.home())
+        parent = QFileDialog.getExistingDirectory(
+            self, "选择保存位置（会在其中新建时间戳文件夹）", str(start_dir))
+        if not parent:
+            return
+        parent = Path(parent)
+        self._last_save_dir = str(parent)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_dir = parent / stamp
+        n = 1
+        while out_dir.exists():
+            out_dir = parent / f"{stamp}_{n}"
+            n += 1
+        parts = self._collect_part_rects(self.renderer)
+        if not parts:
+            QMessageBox.information(self, "提示", "当前没有可导出的仪表盘组件")
+            return
+        fps = self.spin_fps.value()
+        dur = self._default_duration_seconds()
+        rscale = self.combo_render_scale.currentData() or 1
+        max_dur = _PREVIEW_MAX_S if self.chk_preview.isChecked() else 0
+        self.btn_render.setEnabled(False)
+        self.btn_export_parts.setEnabled(False)
+        self.btn_abort.setEnabled(True)
+        self.progress.setValue(0)
+        self.parts_worker = PartsExportWorker(
+            self.renderer, out_dir, parts, fps, dur, rscale, max_dur)
+        self.parts_worker.progress.connect(
+            lambda done, t: self.progress.setValue(int(done / max(1, t) * 100)))
+        self.parts_worker.finished_ok.connect(self._on_parts_done)
+        self.parts_worker.failed.connect(self._on_parts_fail)
+        self.parts_worker.cancelled.connect(self._on_parts_cancelled)
+        self.statusBar().showMessage(
+            f"正在分件导出 {len(parts)} 个组件视频 → {out_dir.name}")
+        self.view.setEnabled(False)
+        self.parts_worker.start()
+
+    def _on_parts_done(self, folder: str, files: list):
+        self.parts_worker = None
+        self.btn_abort.setEnabled(False)
+        self.btn_abort.setText("⛔ 终止")
+        self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
+        self.view.setEnabled(True)
+        self.progress.setValue(100)
+        names = "\n".join(Path(f).name for f in files)
+        self.statusBar().showMessage(f"✅ 分件导出完成: {folder}")
+        QMessageBox.information(
+            self, "分件导出完成",
+            f"已导出 {len(files)} 个组件视频：\n{folder}\n\n{names}")
+
+    def _on_parts_fail(self, err: str):
+        self.parts_worker = None
+        self.btn_abort.setEnabled(False)
+        self.btn_abort.setText("⛔ 终止")
+        self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
+        self.view.setEnabled(True)
+        self.statusBar().showMessage("❌ 分件导出失败")
+        QMessageBox.critical(self, "分件导出失败", err)
+
+    def _on_parts_cancelled(self):
+        self.parts_worker = None
+        self.btn_abort.setEnabled(False)
+        self.btn_abort.setText("⛔ 终止")
+        self.btn_render.setEnabled(True)
+        self.btn_export_parts.setEnabled(True)
+        self.view.setEnabled(True)
+        self.statusBar().showMessage("⛔ 分件导出已终止")
 
     # ── 会话保存 ──
 
