@@ -2646,6 +2646,12 @@ class MainWindow(QMainWindow):
             self._cw, self._ch = int(cs[0]), int(cs[1])
         except (TypeError, ValueError, IndexError):
             self._cw, self._ch = 1920, 1080
+        # 竖屏画幅：窗口也偏高一些，画布预览更大（仅启动时决定，切换画幅不改窗口）
+        if self._ch > self._cw:
+            scr = QApplication.primaryScreen()
+            avail_h = (scr.availableGeometry().height()
+                       if scr is not None else 1080)
+            self.resize(1000, max(820, min(1200, int(avail_h * 0.9))))
         # 上次保存视频的目录（跨工程共享；保存对话框起始位置；None = 桌面）
         self._last_save_dir = self.settings.get("last_save_dir") or None
 
@@ -5021,6 +5027,32 @@ def _choose_startup_mode():
     return dlg.mode, dlg.canvas
 
 
+def _auto_open_last_project(win, canvas) -> None:
+    """启动时自动打开上次工程：画幅与本次所选一致才打开。
+
+    否则停在空白画布，避免选了竖屏却被上次的横屏工程覆盖。
+    """
+    last_proj = win.settings.get("last_project")
+    if not last_proj or not Path(last_proj).exists():
+        return
+    same_aspect = True
+    if canvas is not None:
+        try:
+            proj_canvas = load_project(Path(last_proj)).get("canvas") or []
+            same_aspect = tuple(int(v) for v in proj_canvas) == tuple(canvas)
+        except Exception:
+            same_aspect = False
+    if same_aspect:
+        try:
+            win._load_project_file(Path(last_proj))
+        except Exception as e:
+            print(f"自动打开工程失败: {e}", file=sys.stderr)
+    else:
+        win.statusBar().showMessage(
+            f"上次工程画幅与所选画幅不同，已停在空白画布 "
+            f"（{win._cw}×{win._ch}）；点「打开工程」可继续上次工程", 10000)
+
+
 def main():
     import multiprocessing
     multiprocessing.freeze_support()   # 打包后多进程渲染子进程必需
@@ -5039,13 +5071,7 @@ def main():
 
     win = MainWindow(initial_canvas=canvas)
     win.show()
-    # 启动时自动打开上次工程（若有）；否则保持空画布等用户操作
-    last_proj = win.settings.get("last_project")
-    if last_proj and Path(last_proj).exists():
-        try:
-            win._load_project_file(Path(last_proj))
-        except Exception as e:
-            print(f"自动打开工程失败: {e}", file=sys.stderr)
+    _auto_open_last_project(win, canvas)
     sys.exit(app.exec_())
 
 
