@@ -3022,7 +3022,7 @@ class MainWindow(QMainWindow):
         self.btn_export_parts.setToolTip(
             "把当前显示出来的轨迹、地图、数据面板、坡度仪、海拔图、进度环、心率卡\n"
             "各自裁成一个透明 MOV（尺寸 = 组件在画布上的实际占位 × 输出倍率），\n"
-            "全部放进所选目录下以时间戳命名的新文件夹")
+            "全部放进所选目录下新建的 dashboard_时间戳 文件夹")
         self.btn_export_parts.clicked.connect(self.on_export_parts)
         pf.addRow("", self.btn_export_parts)
         layout.addWidget(pg)
@@ -4456,7 +4456,7 @@ class MainWindow(QMainWindow):
             start_dir = QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)
         if not start_dir:
             start_dir = str(Path.home() / "Desktop")
-        default_name = datetime.now().strftime("%Y%m%d_%H%M%S") + ".mov"
+        default_name = "dashboard_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".mov"
         if self._sub_mode and self._sub_range:
             # 子轨迹：时间戳命名与完整仪表盘一致，末尾追加该段在完整轨迹
             # 成片里的起始位置（分:秒:帧），导入剪辑软件后按它对齐原片
@@ -4555,43 +4555,43 @@ class MainWindow(QMainWindow):
                   r.node_font_size * ts * 1.5)
         box = clip(bx0, by0, bx1 - bx0, by1 - by0, pad)
         if box:
-            parts.append(("01_轨迹", box))
+            parts.append(("dashboard_01_轨迹", box))
         # 地图导航
         if r.show_map:
             size = float(r.map_size) * float(r.map_scale)
             box = clip(r.map_pos[0], r.map_pos[1], size, size)
             if box:
-                parts.append(("02_地图导航", box))
+                parts.append(("dashboard_02_地图导航", box))
         # 数据面板（背景条向外扩的部分也要包含）
         pad = float(r.panel_bg_pad) * float(r.panel_scale)
         box = clip(r.panel_pos[0], r.panel_pos[1],
                    _panel_span_w(r), _panel_span_h(r), pad)
         if box:
-            parts.append(("03_数据面板", box))
+            parts.append(("dashboard_03_数据面板", box))
         # 动态坡度仪
         if r.show_slope_gauge:
             gw, gh = gauge_footprint(r.gauge_style, r.slope_gauge_size)
             box = clip(r.slope_gauge_pos[0], r.slope_gauge_pos[1], gw, gh)
             if box:
-                parts.append(("04_坡度仪", box))
+                parts.append(("dashboard_04_坡度仪", box))
         # 海拔一览图
         if r.show_elev_profile:
             box = clip(r.elev_profile_pos[0], r.elev_profile_pos[1],
                        r.elev_profile_w, r.elev_profile_h)
             if box:
-                parts.append(("05_海拔图", box))
+                parts.append(("dashboard_05_海拔图", box))
         # 进度环
         if r.show_progress_ring:
             rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
             box = clip(r.progress_ring_pos[0], r.progress_ring_pos[1], rw, rh)
             if box:
-                parts.append(("06_进度环", box))
+                parts.append(("dashboard_06_进度环", box))
         # 心率卡
         if r.show_heart_card:
             box = clip(r.hr_card_pos[0], r.hr_card_pos[1],
                        r.hr_card_w, r.hr_card_h)
             if box:
-                parts.append(("07_心率卡", box))
+                parts.append(("dashboard_07_心率卡", box))
         return parts
 
     def on_export_parts(self):
@@ -4609,10 +4609,10 @@ class MainWindow(QMainWindow):
         parent = Path(parent)
         self._last_save_dir = str(parent)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = parent / stamp
+        out_dir = parent / f"dashboard_{stamp}"
         n = 1
         while out_dir.exists():
-            out_dir = parent / f"{stamp}_{n}"
+            out_dir = parent / f"dashboard_{stamp}_{n}"
             n += 1
         parts = self._collect_part_rects(self.renderer)
         if not parts:
