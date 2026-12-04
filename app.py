@@ -3870,10 +3870,13 @@ class MainWindow(QMainWindow):
             return
         # 新建工程沿用「上一次长视频仪表盘」的完整配置（画布大小/布局/外观/
         # 时长帧率等），只排除与具体轨迹绑定的字段；没有存档时退回共享外观
-        # 画幅以当前下拉为准：选了 16:9 / 9:16 就统一套成该尺寸
+        # 画幅以当前下拉为准：选了 16:9 / 9:16 就统一套成该尺寸，
+        # 并且横屏/竖屏各读各自的存档，互不覆盖
         aspect = self.combo_aspect.currentData()
+        target_wh = _ASPECT_PRESETS.get(aspect) or (self._cw, self._ch)
+        orient = HS.dashboard_aspect(target_wh)
         style = HS.style_overrides(path)
-        defaults = HS.load_dashboard_defaults("long")
+        defaults = HS.load_dashboard_defaults("long", aspect=orient)
         if defaults:
             style = {**style, **defaults}
         elif not style and self.renderer is not None:

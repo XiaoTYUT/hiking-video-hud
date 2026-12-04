@@ -137,27 +137,64 @@ STYLE_DEFAULTS_PATH = CONFIG_DIR / "style_defaults.json"
 LONG_DEFAULTS_PATH = STYLE_DEFAULTS_PATH.with_name("long_dashboard_defaults.json")
 SHORT_DEFAULTS_PATH = STYLE_DEFAULTS_PATH.with_name("short_dashboard_defaults.json")
 
+# 长仪表盘按画布方向分开存档：横屏工程与竖屏工程的布局/外观互不覆盖
+# （LONG_DEFAULTS_PATH 仅作为升级前的旧存档兜底读取）
+LONG_DEFAULTS_PATHS = {
+    "landscape": STYLE_DEFAULTS_PATH.with_name(
+        "long_dashboard_defaults_landscape.json"),
+    "portrait": STYLE_DEFAULTS_PATH.with_name(
+        "long_dashboard_defaults_portrait.json"),
+}
+
 # 与具体轨迹/工程绑定的字段，不写进公共默认配置
 _DASHBOARD_BOUND_KEYS = {"version", "kml_path", "key_nodes", "key_nodes_kml",
                          "key_nodes_by_kml", "segments",
                          "trajectory"}   # 轨迹平移/缩放随轨迹包围盒，不继承
 
 
-def _dashboard_defaults_path(kind: str) -> Path:
+def dashboard_aspect(canvas) -> str | None:
+    """画布 (宽, 高) → "portrait"（竖屏）/ "landscape"（横屏）。"""
+    try:
+        w, h = int(canvas[0]), int(canvas[1])
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    return "portrait" if h > w else "landscape"
+
+
+def _dashboard_defaults_path(kind: str, aspect: str | None = None) -> Path:
+    if kind == "long" and aspect in LONG_DEFAULTS_PATHS:
+        return LONG_DEFAULTS_PATHS[aspect]
     return LONG_DEFAULTS_PATH if kind == "long" else SHORT_DEFAULTS_PATH
 
 
-def load_dashboard_defaults(kind: str) -> dict:
-    """读取长/短视频仪表盘上一次的完整配置（不含轨迹绑定项）。"""
+def _read_json(path: Path) -> dict:
     try:
-        data = json.loads(_dashboard_defaults_path(kind).read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def save_dashboard_defaults(kind: str, data: dict) -> Path | None:
-    """把当前仪表盘的配置存成同类仪表盘下次新建工程的默认值。"""
+def load_dashboard_defaults(kind: str, aspect: str | None = None) -> dict:
+    """读取长/短视频仪表盘上一次的完整配置（不含轨迹绑定项）。
+
+    长仪表盘按 aspect 分方向读取；该方向还没存过时退回旧的单文件存档。
+    """
+    path = _dashboard_defaults_path(kind, aspect)
+    data = _read_json(path)
+    if not data and kind == "long" and aspect and path != LONG_DEFAULTS_PATH:
+        data = _read_json(LONG_DEFAULTS_PATH)
+    return data
+
+
+def save_dashboard_defaults(kind: str, data: dict,
+                            aspect: str | None = None) -> Path | None:
+    """把当前仪表盘的配置存成同类仪表盘下次新建工程的默认值。
+
+    长仪表盘按数据里的 canvas 自动判定横屏/竖屏，分别写入各自的存档。
+    """
+    if kind == "long":
+        aspect = aspect or dashboard_aspect(data.get("canvas"))
     clean = {k: v for k, v in data.items() if k not in _DASHBOARD_BOUND_KEYS}
     layouts = data.get("layouts")
     if isinstance(layouts, dict):
@@ -169,7 +206,7 @@ def save_dashboard_defaults(kind: str, data: dict) -> Path | None:
             for ratio, layout in layouts.items()
         }
     try:
-        path = _dashboard_defaults_path(kind)
+        path = _dashboard_defaults_path(kind, aspect)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(clean, ensure_ascii=False, indent=2),
                         encoding="utf-8")
