@@ -3514,9 +3514,12 @@ class MainWindow(QMainWindow):
         if self.renderer is None or self.trajectory_item is None:
             return
         for item, which in getattr(self, "_start_end_dots", []):
-            item.setBrush(QBrush(QColor(
-                *(self.renderer.start_color if which == "start"
-                  else self.renderer.end_color))))
+            try:
+                item.setBrush(QBrush(QColor(
+                    *(self.renderer.start_color if which == "start"
+                      else self.renderer.end_color))))
+            except RuntimeError:
+                pass        # 图形项已随场景重建被删除
 
     def _open_node_editor(self):
         """打开关键节点编辑器对话框。"""
@@ -3535,7 +3538,10 @@ class MainWindow(QMainWindow):
     def _rebuild_node_items(self):
         """重建关键节点图形：彩色标记 + 名称标签，作为轨迹子项跟随拖拽缩放。"""
         for it in getattr(self, "_node_items", []):
-            self.scene.removeItem(it)
+            try:
+                self.scene.removeItem(it)
+            except RuntimeError:
+                pass        # 已随 scene.clear() 删除
         self._node_items = []
         self._node_scale_items = []      # [(item, 缩放锚点)] 供反向补偿用
         if self.renderer is None or self.trajectory_item is None:
@@ -3607,7 +3613,10 @@ class MainWindow(QMainWindow):
         inv = (1.0 / s) if (s > 1e-6 and
                             not getattr(self.renderer, "node_scale_with_track", True)) else 1.0
         for it in getattr(self, "_node_scale_items", []):
-            it.setScale(inv)
+            try:
+                it.setScale(inv)
+            except RuntimeError:
+                pass        # 图形项已随场景重建被删除
 
     def _rebuild_position_preview(self):
         """主画布上的实时位置标记预览（驴头/红点光晕）。
@@ -4223,6 +4232,12 @@ class MainWindow(QMainWindow):
 
         # 清空并重建 scene
         self.scene.clear()
+        # scene.clear() 会删掉旧的 Qt 图形项：先清空引用列表，
+        # 否则后续按旧引用调用（如节点缩放补偿）会报 "object has been deleted"
+        self._node_items = []
+        self._node_scale_items = []
+        self._position_preview = []
+        self._start_end_dots = []
         self.scene.setSceneRect(0, 0, w, h)
 
         # 轨迹（用 base_projected 原始坐标，Qt 变换由 setPos/setScale 处理）
