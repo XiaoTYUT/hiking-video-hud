@@ -1422,6 +1422,9 @@ class _RenderCancelled(Exception):
 
 _PREVIEW_MAX_S = 60      # 预览模式最长输出时长（秒）
 
+# 画幅预设：key = 下拉数据，value = 画布宽高（输出倍率在此基础上再乘）
+_ASPECT_PRESETS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
+
 
 class RenderWorker(QThread):
     progress = pyqtSignal(int, int)
@@ -2552,7 +2555,7 @@ class SegmentDialog(QDialog):
 # ─────────────────────── 主窗口 ───────────────────────
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, initial_canvas=None):
         super().__init__()
         self.setWindowTitle("运动轨迹可视化 & 视频生成")
         self.resize(1320, 780)
@@ -2595,8 +2598,8 @@ class MainWindow(QMainWindow):
 
         # 全局设置（仅窗口级状态：最近工程列表 / 视频输出目录 / 默认画布 / 上次工程路径）
         self.settings = load_global_settings()
-        # 新建工程的默认画布尺寸
-        cs = self.settings.get("default_canvas") or [1920, 1080]
+        # 新建工程的默认画布尺寸（启动时选中的画幅优先于上次会话）
+        cs = initial_canvas or self.settings.get("default_canvas") or [1920, 1080]
         try:
             self._cw, self._ch = int(cs[0]), int(cs[1])
         except (TypeError, ValueError, IndexError):
@@ -2884,6 +2887,16 @@ class MainWindow(QMainWindow):
         # 输出规格（spin 初值从上次会话恢复，首次运行为默认值）
         sg = QGroupBox("输出规格")
         sf = QFormLayout(sg)
+        # 画幅预设：16:9 横屏 / 9:16 竖屏，切换时按比例重排仪表盘位置
+        self.combo_aspect = QComboBox()
+        self.combo_aspect.addItem("16:9 横屏（1920×1080）", "16:9")
+        self.combo_aspect.addItem("9:16 竖屏（1080×1920）", "9:16")
+        self.combo_aspect.addItem("自定义", "custom")
+        self.combo_aspect.setToolTip(
+            "视频画幅：16:9 横屏用于常规平台，9:16 竖屏用于抖音/视频号/Reels\n"
+            "切换时仪表盘各组件按新旧画布比例重新摆放并夹在画布内，\n"
+            "组件尺寸保持不变；手动改宽度/高度会跳到「自定义」")
+        self.combo_aspect.currentIndexChanged.connect(self._on_aspect_changed)
         self.spin_width = QSpinBox()
         self.spin_width.setRange(480, 4096)
         self.spin_width.setValue(self._cw)
@@ -2892,9 +2905,11 @@ class MainWindow(QMainWindow):
         self.spin_height.setValue(self._ch)
         self.spin_width.valueChanged.connect(lambda v: self._on_size_changed())
         self.spin_height.valueChanged.connect(lambda v: self._on_size_changed())
+        sf.addRow("画幅", self.combo_aspect)
         sf.addRow("宽度", self.spin_width)
         sf.addRow("高度", self.spin_height)
         layout.addWidget(sg)
+        self._sync_aspect_combo()
 
         # 外观与仪表配置窗口（与短视频仪表盘共用同一个窗口）
         self._build_appearance_dialog()
@@ -3592,6 +3607,128 @@ class MainWindow(QMainWindow):
             e.setFlag(QGraphicsItem.ItemIsSelectable, False)
             self._position_preview.append(e)
 
+    # ── 画幅（16:9 / 9:16）──
+
+    def _sync_aspect_combo(self):
+        """按当前画布尺寸把「画幅」下拉同步到对应预设（非预设尺寸 = 自定义）。"""
+        if not hasattr(self, "combo_aspect"):
+            return
+        key = "custom"
+        for k, (w, h) in _ASPECT_PRESETS.items():
+            if (self._cw, self._ch) == (w, h):
+                key = k
+                break
+        idx = self.combo_aspect.findData(key)
+        if idx >= 0 and idx != self.combo_aspect.currentIndex():
+            self.combo_aspect.blockSignals(True)
+            self.combo_aspect.setCurrentIndex(idx)
+            self.combo_aspect.blockSignals(False)
+
+    def _on_aspect_changed(self, _idx: int):
+        """下拉切画幅：套用预设尺寸，并按比例重排现有仪表盘。"""
+        if self._loading:
+            return
+        key = self.combo_aspect.currentData()
+        if key not in _ASPECT_PRESETS:
+            return          # 自定义：交给宽度/高度输入框
+        w, h = _ASPECT_PRESETS[key]
+        if (w, h) != (self._cw, self._ch):
+            self._apply_canvas_size(w, h)
+
+    def _apply_canvas_size(self, w: int, h: int):
+        """切换画布尺寸：各组件位置按新旧画布比例映射，尺寸保持不变。
+
+        轨迹投影本来就会按画布重新自适应，只把用户拖出来的偏移量按比例换算；
+        重排后统一夹回画布内，避免竖屏时右上角组件跑到画布外。
+        """
+        w, h = int(w), int(h)
+        old_w, old_h = max(1, self._cw), max(1, self._ch)
+        if (w, h) == (old_w, old_h):
+            return
+        sx, sy = w / old_w, h / old_h
+        r = self.renderer
+        for spin, val in ((self.spin_width, w), (self.spin_height, h)):
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+        self._loading = True
+        try:
+            self._on_size_changed()          # 重算投影 + 重建轨迹/节点
+            if r is not None:
+                # 尺寸切换会把旧的像素位置写回 renderer，故重排放在其后
+                r.panel_pos = (r.panel_pos[0] * sx, r.panel_pos[1] * sy)
+                r.map_pos = (r.map_pos[0] * sx, r.map_pos[1] * sy)
+                r.slope_gauge_pos = (r.slope_gauge_pos[0] * sx,
+                                     r.slope_gauge_pos[1] * sy)
+                r.elev_profile_pos = (r.elev_profile_pos[0] * sx,
+                                      r.elev_profile_pos[1] * sy)
+                r.progress_ring_pos = (r.progress_ring_pos[0] * sx,
+                                       r.progress_ring_pos[1] * sy)
+                r.hr_card_pos = (r.hr_card_pos[0] * sx, r.hr_card_pos[1] * sy)
+                r.trajectory_offset = (r.trajectory_offset[0] * sx,
+                                       r.trajectory_offset[1] * sy)
+                self._clamp_layout_to_canvas()
+                self._sync_layout_from_renderer()
+        finally:
+            self._loading = False
+        self._sync_aspect_combo()
+        self._update_frames_label()
+        self._mark_dirty()
+
+    def _clamp_layout_to_canvas(self):
+        """把各组件左上角夹进画布（尺寸大于画布时贴左上角）。"""
+        r = self.renderer
+        if r is None:
+            return
+        w, h = float(self._cw), float(self._ch)
+
+        def clamp(pos, ew, eh):
+            return (min(max(0.0, float(pos[0])), max(0.0, w - ew)),
+                    min(max(0.0, float(pos[1])), max(0.0, h - eh)))
+
+        r.panel_pos = clamp(r.panel_pos, _panel_span_w(r), _panel_span_h(r))
+        msize = float(r.map_size) * float(r.map_scale)
+        r.map_pos = clamp(r.map_pos, msize, msize)
+        gw, gh = gauge_footprint(r.gauge_style, r.slope_gauge_size)
+        r.slope_gauge_pos = clamp(r.slope_gauge_pos, gw, gh)
+        r.elev_profile_pos = clamp(r.elev_profile_pos,
+                                   r.elev_profile_w, r.elev_profile_h)
+        rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
+        r.progress_ring_pos = clamp(r.progress_ring_pos, rw, rh)
+        r.hr_card_pos = clamp(r.hr_card_pos, r.hr_card_w, r.hr_card_h)
+
+    def _sync_layout_from_renderer(self):
+        """把 renderer 里的位置/缩放写回各预览项（画幅变化后统一刷新）。"""
+        r = self.renderer
+        if r is None:
+            return
+        if self.trajectory_item is not None:
+            self.trajectory_item.setPos(*r.trajectory_offset)
+            self.trajectory_item.setScale(r.trajectory_scale)
+            self.trajectory_item._sync()
+        if self.panel_item is not None:
+            self.panel_item.setPos(*r.panel_pos)
+            self.panel_item._s = r.panel_scale
+            self.panel_item._apply_scale()
+            self.panel_item._sync()
+        if self.map_item is not None:
+            self.map_item.setPos(*r.map_pos)
+            self.map_item._s = r.map_scale
+            size = r.map_size * r.map_scale
+            self.map_item.setRect(0, 0, size, size)
+            self.map_item._sync()
+        if self.gauge_item is not None:
+            self.gauge_item.setPos(*r.slope_gauge_pos)
+            self.gauge_item._sync()
+        if self.elev_item is not None:
+            self.elev_item.sync_layout()
+        if self.ring_item is not None:
+            self.ring_item.sync_layout()
+        if self.heart_item is not None:
+            self.heart_item.sync_layout()
+        if self.scene is not None:
+            self.scene.update()
+
     def _on_size_changed(self):
         self._cw = self.spin_width.value()
         self._ch = self.spin_height.value()
@@ -3651,6 +3788,7 @@ class MainWindow(QMainWindow):
             self.view.fitInView(self.scene.sceneRect(), Qt.KeepAspectRatio)
             self.scene.update()
         self._mark_dirty()   # 画布尺寸变化 = 工程变脏（即便无 KML 也存 canvas）
+        self._sync_aspect_combo()   # 手改宽高 → 下拉跳到「自定义」
 
     # ── 工程加载 ──
 
@@ -3667,6 +3805,8 @@ class MainWindow(QMainWindow):
             return
         # 新建工程沿用「上一次长视频仪表盘」的完整配置（画布大小/布局/外观/
         # 时长帧率等），只排除与具体轨迹绑定的字段；没有存档时退回共享外观
+        # 画幅以当前下拉为准：选了 16:9 / 9:16 就统一套成该尺寸
+        aspect = self.combo_aspect.currentData()
         style = HS.style_overrides(path)
         defaults = HS.load_dashboard_defaults("long")
         if defaults:
@@ -3686,6 +3826,12 @@ class MainWindow(QMainWindow):
             return
         finally:
             self._loading = False
+        # 画幅预设与存档尺寸不一致 → 按比例重排到所选画幅
+        if aspect in _ASPECT_PRESETS:
+            tw, th = _ASPECT_PRESETS[aspect]
+            if (self._cw, self._ch) != (tw, th):
+                self._apply_canvas_size(tw, th)
+                self._reset_undo_baseline()
         self.current_project_path = None
         self._project_dirty = True
         self._sub_mode = False
@@ -3791,6 +3937,7 @@ class MainWindow(QMainWindow):
                 pass
             self.spin_width.blockSignals(False)
             self.spin_height.blockSignals(False)
+            self._sync_aspect_combo()
         # 帧率 / 输出倍率 / 分段设置（新建工程沿用上次长仪表盘参数）
         fps = s.get("fps")
         if fps is not None:
@@ -4635,14 +4782,20 @@ def _build_startup_dialog() -> QDialog:
     lay.addSpacing(6)
 
     dlg.mode = "cancel"
+    dlg.canvas = None
 
-    def pick(mode: str) -> None:
+    def pick(mode: str, canvas=None) -> None:
         dlg.mode = mode
+        dlg.canvas = canvas
         dlg.accept()
 
-    btn_full = QPushButton("生成完整仪表盘    ·    整条轨迹 16:9 横屏视频")
-    btn_full.clicked.connect(lambda: pick("full"))
+    btn_full = QPushButton("生成完整仪表盘 · 16:9 横屏    ·    1920×1080")
+    btn_full.clicked.connect(lambda: pick("full", (1920, 1080)))
     lay.addWidget(btn_full)
+
+    btn_vertical = QPushButton("生成完整仪表盘 · 9:16 竖屏    ·    1080×1920")
+    btn_vertical.clicked.connect(lambda: pick("full", (1080, 1920)))
+    lay.addWidget(btn_vertical)
 
     btn_clip = QPushButton("为每个视频生成小仪表盘    ·    9:16 / 16:9 烧录或透明 MOV")
     btn_clip.clicked.connect(lambda: pick("clip"))
@@ -4651,10 +4804,10 @@ def _build_startup_dialog() -> QDialog:
     return dlg
 
 
-def _choose_startup_mode() -> str:
+def _choose_startup_mode():
     dlg = _build_startup_dialog()
     dlg.exec_()
-    return dlg.mode
+    return dlg.mode, dlg.canvas
 
 
 def main():
@@ -4664,7 +4817,7 @@ def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
 
-    mode = _choose_startup_mode()
+    mode, canvas = _choose_startup_mode()
     if mode == "cancel":
         return
     if mode == "clip":
@@ -4673,7 +4826,7 @@ def main():
         win.show()
         sys.exit(app.exec_())
 
-    win = MainWindow()
+    win = MainWindow(initial_canvas=canvas)
     win.show()
     # 启动时自动打开上次工程（若有）；否则保持空画布等用户操作
     last_proj = win.settings.get("last_project")
