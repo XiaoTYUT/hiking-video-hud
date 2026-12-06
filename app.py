@@ -4537,7 +4537,12 @@ class MainWindow(QMainWindow):
     # ── 分件导出（当前显示的组件各出一个透明 MOV）──
 
     def _collect_part_rects(self, r) -> list:
-        """当前显示组件在 1× 画布上的裁剪区域 [(文件名, (x, y, w, h)), ...]。"""
+        """当前显示组件在 1× 画布上的裁剪区域
+        [(文件名, (x, y, w, h), layer_key), ...]。
+
+        layer_key 对应 renderer.render_frame 的 only_layer：分件导出时每个组件
+        只渲自己这一层，其他组件整体不画，避免矩形互相重叠时把别人的画面带出来。
+        """
         cw, ch = float(r.width), float(r.height)
 
         def clip(x, y, w, h, pad=0.0):
@@ -4551,47 +4556,70 @@ class MainWindow(QMainWindow):
         # 轨迹：包围盒 + 当前位置标记/节点标签的余量
         bx0, by0, bx1, by1 = r.get_bounds()
         ts = max(0.25, float(r.trajectory_scale))
+        # 先按经验值给一个 pad（兜底）
         pad = max(24.0, r.position_size * ts * 0.75,
                   r.node_font_size * ts * 1.5)
+        # 关键节点标签实际占位并入包围盒：估算每个节点标签的文字宽度，
+        # 把它从轨迹折线外扩出去，避免分件导出时把中文名字截掉一半
+        nts = ts if getattr(r, "node_scale_with_track", True) else 1.0
+        char_w = float(r.node_font_size) * nts          # 中文每个字 ≈ 一个全角字宽
+        pad_x_node = 6.0 * nts                           # 标签胶囊左右 padding
+        gap = (float(r.node_radius) + 4.0) * nts          # 圆点到标签起点的间距
+        label_top = 22.0 * nts                            # 标签在圆点上方 22px
+        for name, nx, ny, side in r.get_node_projected():
+            tw = char_w * max(1, len(name)) + pad_x_node * 2.0
+            # 文字胶囊的垂直范围：圆点上方 label_top 起，往下覆盖字高 + pad
+            ly0 = ny - label_top - float(r.node_font_size) * nts * 0.6
+            ly1 = ny - label_top + float(r.node_font_size) * nts * 0.6
+            if side == "left":
+                # 靠左：标签右边缘 = nx - gap，向左伸 tw
+                lx0 = nx - gap - tw
+                lx1 = nx - gap
+            else:
+                # 靠右：标签左边缘 = nx + gap，向右伸 tw
+                lx0 = nx + gap
+                lx1 = nx + gap + tw
+            bx0 = min(bx0, lx0); bx1 = max(bx1, lx1)
+            by0 = min(by0, ly0); by1 = max(by1, ly1)
         box = clip(bx0, by0, bx1 - bx0, by1 - by0, pad)
         if box:
-            parts.append(("dashboard_01_轨迹", box))
+            parts.append(("dashboard_01_轨迹", box, "track"))
         # 地图导航
         if r.show_map:
             size = float(r.map_size) * float(r.map_scale)
             box = clip(r.map_pos[0], r.map_pos[1], size, size)
             if box:
-                parts.append(("dashboard_02_地图导航", box))
+                parts.append(("dashboard_02_地图导航", box, "map"))
         # 数据面板（背景条向外扩的部分也要包含）
         pad = float(r.panel_bg_pad) * float(r.panel_scale)
         box = clip(r.panel_pos[0], r.panel_pos[1],
                    _panel_span_w(r), _panel_span_h(r), pad)
         if box:
-            parts.append(("dashboard_03_数据面板", box))
+            parts.append(("dashboard_03_数据面板", box, "panel"))
         # 动态坡度仪
         if r.show_slope_gauge:
             gw, gh = gauge_footprint(r.gauge_style, r.slope_gauge_size)
             box = clip(r.slope_gauge_pos[0], r.slope_gauge_pos[1], gw, gh)
             if box:
-                parts.append(("dashboard_04_坡度仪", box))
+                parts.append(("dashboard_04_坡度仪", box, "gauge"))
         # 海拔一览图
         if r.show_elev_profile:
             box = clip(r.elev_profile_pos[0], r.elev_profile_pos[1],
                        r.elev_profile_w, r.elev_profile_h)
             if box:
-                parts.append(("dashboard_05_海拔图", box))
+                parts.append(("dashboard_05_海拔图", box, "elev"))
         # 进度环
         if r.show_progress_ring:
             rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
             box = clip(r.progress_ring_pos[0], r.progress_ring_pos[1], rw, rh)
             if box:
-                parts.append(("dashboard_06_进度环", box))
+                parts.append(("dashboard_06_进度环", box, "ring"))
         # 心率卡
         if r.show_heart_card:
             box = clip(r.hr_card_pos[0], r.hr_card_pos[1],
                        r.hr_card_w, r.hr_card_h)
             if box:
-                parts.append(("dashboard_07_心率卡", box))
+                parts.append(("dashboard_07_心率卡", box, "heart"))
         return parts
 
     def on_export_parts(self):
@@ -4609,10 +4637,14 @@ class MainWindow(QMainWindow):
         parent = Path(parent)
         self._last_save_dir = str(parent)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_dir = parent / f"dashboard_{stamp}"
+        # 子轨迹模式：与普通渲染一致，文件夹名末尾追加该段在完整轨迹
+        # 成片里的起始位置（分:秒:帧），便于导入剪辑软件后按它对齐原片
+        tc = self._sub_timecode() if (self._sub_mode and self._sub_range) else ""
+        base_dir = f"dashboard_{stamp}" + (f"_{tc}" if tc else "")
+        out_dir = parent / base_dir
         n = 1
         while out_dir.exists():
-            out_dir = parent / f"dashboard_{stamp}_{n}"
+            out_dir = parent / f"{base_dir}_{n}"
             n += 1
         parts = self._collect_part_rects(self.renderer)
         if not parts:
@@ -4633,8 +4665,9 @@ class MainWindow(QMainWindow):
         self.parts_worker.finished_ok.connect(self._on_parts_done)
         self.parts_worker.failed.connect(self._on_parts_fail)
         self.parts_worker.cancelled.connect(self._on_parts_cancelled)
+        preview_tag = "（预览模式，仅前 60 秒）" if max_dur else ""
         self.statusBar().showMessage(
-            f"正在分件导出 {len(parts)} 个组件视频 → {out_dir.name}")
+            f"正在分件导出 {len(parts)} 个组件视频{preview_tag} → {out_dir.name}")
         self.view.setEnabled(False)
         self.parts_worker.start()
 

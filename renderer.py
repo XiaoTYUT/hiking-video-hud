@@ -1508,7 +1508,8 @@ class Renderer:
     # ── 渲染单帧 ──
 
     def render_frame(self, idx: int, hr_time: float | None = None,
-                     beat_time: float | None = None) -> Image.Image:
+                     beat_time: float | None = None,
+                     only_layer: str | None = None) -> Image.Image:
         """渲染第 idx 个轨迹点对应的帧。
 
         idx 由 _build_frame_plan 预计算（浮点，用于地图中心平滑）：
@@ -1519,6 +1520,10 @@ class Renderer:
         轨迹切片/标记用 int(idx)（离散点折线，本就该跳）；
         数据面板数值、进度环、坡度仪、地图导航中心均用浮点 idx 插值
         （每帧连续变化，不再整点跳变）。
+
+        only_layer：分件导出专用。传入时只画对应那一层（"track"/"map"/
+        "panel"/"gauge"/"elev"/"ring"/"heart"），其他组件整体跳过——
+        即使别的组件叠在本层矩形内，导出视频里也不会带过来。
         """
         n = len(self.points)
         idx_f = max(0.0, min(n - 1, float(idx)))
@@ -1527,33 +1532,41 @@ class Renderer:
         d = ImageDraw.Draw(img)
 
         # 1~2c) 轨迹图层（未走/已走折线、起终点、关键节点、当前位置）
-        self._draw_track_layer(img, d, idx_f)
+        if only_layer is None or only_layer == "track":
+            self._draw_track_layer(img, d, idx_f)
 
         # 3) 数据面板（数值按浮点索引插值 → 帧间连续变化，不再整点跳变）
-        ascent = interp_at(self.cum_ascent, idx_f)
-        dist_km = interp_at(self.cum_dist, idx_f) / 1000.0
-        elapsed = interp_at(self.cum_time, idx_f)
-        elev = self._interp_elev(idx_f)
-        slope = interp_at(self.slope_pct, idx_f)
-        pace = interp_at(self.pace_s, idx_f)
-        self._draw_panel(img, d, ascent, dist_km, elapsed, elev, slope, pace)
+        if only_layer is None or only_layer == "panel":
+            ascent = interp_at(self.cum_ascent, idx_f)
+            dist_km = interp_at(self.cum_dist, idx_f) / 1000.0
+            elapsed = interp_at(self.cum_time, idx_f)
+            elev = self._interp_elev(idx_f)
+            slope = interp_at(self.slope_pct, idx_f)
+            pace = interp_at(self.pace_s, idx_f)
+            self._draw_panel(img, d, ascent, dist_km, elapsed, elev, slope, pace)
 
         # 3b) 动态坡度仪（独立于数据面板，可单独拖动/调大小）
-        self._draw_slope_gauge(img, idx_f)
+        if (only_layer is None or only_layer == "gauge") \
+                and self.show_slope_gauge:
+            self._draw_slope_gauge(img, idx_f)
 
         # 3c) 进度环（当前里程 / 全程里程，独立于数据面板）
-        self._draw_progress_ring(img, idx_f)
+        if (only_layer is None or only_layer == "ring") \
+                and getattr(self, "show_progress_ring", False):
+            self._draw_progress_ring(img, idx_f)
 
         # 4) 地图导航面板（以当前位置为中心，始终北朝上）
-        if self.show_map:
+        if (only_layer is None or only_layer == "map") and self.show_map:
             self._draw_map(img, d, idx_f)   # 传浮点 idx：地图中心平滑插值
 
         # 5) 海拔一览图（整条路线的海拔剖面 + 跟随当前位置的动态标记）
-        if getattr(self, "show_elev_profile", False):
+        if (only_layer is None or only_layer == "elev") \
+                and getattr(self, "show_elev_profile", False):
             self._draw_elev_profile(img, d, idx_f)
 
         # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
-        if getattr(self, "show_heart_card", False):
+        if (only_layer is None or only_layer == "heart") \
+                and getattr(self, "show_heart_card", False):
             self._draw_heart_card(img, idx_f, hr_time, beat_time)
 
         return img
@@ -1620,10 +1633,15 @@ class Renderer:
                 x0, y0 = tx + tb[0] - pad_x, ty + tb[1] - pad_y
                 x1, y1 = tx + tb[2] + pad_x, ty + tb[3] + pad_y
                 bar_h = y1 - y0
+                # 半透明黑底条 + 半透明白字：导出时让底下的轨迹能透出来
+                # （预览里 Qt 合成自然通透，PIL 里底条 115 仍偏厚，文字 255 完全盖住轨迹，
+                #   这里把底条降到 ~70、文字 alpha 再打 0.7 折，避免标签把轨迹整条遮断）
+                bar_a = int(round(115 * 0.6))
                 d.rounded_rectangle([x0, y0, x1, y1],
                                     radius=bar_h / 2,   # 胶囊形
-                                    fill=(0, 0, 0, 115))
-                d.text((tx, ty), name, fill=(255, 255, 255, text_a),
+                                    fill=(0, 0, 0, bar_a))
+                text_a_export = int(round(text_a * 0.7))
+                d.text((tx, ty), name, fill=(255, 255, 255, text_a_export),
                        font=node_font)
 
         # 2c) 当前位置标记（最后绘制 = 层级最高：盖住轨迹、关键节点标签与起终点，
@@ -2451,8 +2469,13 @@ class Renderer:
 
     def _render_frames_to(self, frames_dir: Path, fps: int, duration_s: int,
                           progress_cb=None, workers: int = 0,
-                          max_duration_s: int = 0) -> int:
-        """把整条时间线的帧渲染成 PNG 序列（单视频与分件导出共用）。"""
+                          max_duration_s: int = 0,
+                          only_layer: str | None = None) -> int:
+        """把整条时间线的帧渲染成 PNG 序列（单视频与分件导出共用）。
+
+        only_layer：分件导出用。传入时每帧只画这一层（其他组件不画），
+        这样即使组件矩形互相重叠，导出的视频也不会带入别的组件画面。
+        """
         # 越界预警：超出画布的轨迹在视频中会被裁剪，提前写入日志暴露问题
         x0, y0, x1, y1 = self.get_bounds()
         if x0 < 0 or y0 < 0 or x1 > self.width or y1 > self.height:
@@ -2489,7 +2512,7 @@ class Renderer:
             for f in range(total_frames):
                 frame = self.render_frame(
                     idx_list[f], hr_time=hr_times[f] if hr_times else None,
-                    beat_time=beat_times[f])
+                    beat_time=beat_times[f], only_layer=only_layer)
                 # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
                 frame.save(frames_dir / f"frame_{f:05d}.png", compress_level=1)
                 if progress_cb is not None:
@@ -2497,16 +2520,19 @@ class Renderer:
         else:
             self._render_frames_parallel(
                 idx_list, frames_dir, total_frames, workers, progress_cb,
-                hr_times=hr_times, beat_times=beat_times)
+                hr_times=hr_times, beat_times=beat_times,
+                only_layer=only_layer)
         return total_frames
 
     def render_parts(self, out_dir: Path, parts, fps: int, duration_s: int,
                      progress_cb=None, workers: int = 0,
                      render_scale: int = 1,
                      max_duration_s: int = 0) -> List[Path]:
-        """分件导出：按组件区域裁剪出多个透明 MOV（一帧只渲染一次）。
+        """分件导出：每个组件只渲自己一层，再按该组件矩形裁出透明 MOV。
 
-        parts: [(文件名主干, (x, y, w, h)), ...]，坐标是 1× 画布像素；
+        parts: [(文件名主干, (x, y, w, h), layer_key), ...]，坐标是 1× 画布像素；
+        layer_key 对应 renderer.render_frame 的 only_layer 参数——传入时该组件
+        自己的帧只画这一层，其他组件整体跳过，避免矩形重叠时把别人画面带出来。
         render_scale 与整片一致，裁剪坐标在内部按倍率放大。
         """
         saved = self._apply_render_scale(render_scale)
@@ -2518,15 +2544,24 @@ class Renderer:
         out_dir.mkdir(parents=True, exist_ok=True)
         outputs: List[Path] = []
         try:
-            with tempfile.TemporaryDirectory() as tmpdir:
-                frames_dir = Path(tmpdir) / "frames"
-                frames_dir.mkdir()
-                total = self._render_frames_to(frames_dir, fps, duration_s,
-                                               progress_cb, workers,
-                                               max_duration_s)
-                for stem, rect in parts:
-                    if progress_cb is not None:
-                        progress_cb(total, total)   # 顺带检测取消标志
+            for item in parts:
+                # 兼容旧调用：layer_key 缺省时退化为 None（画全部）
+                if len(item) == 3:
+                    stem, rect, layer_key = item
+                else:
+                    stem, rect = item
+                    layer_key = None
+                if progress_cb is not None:
+                    progress_cb(0, 1)   # 每个 part 起步，给 UI 一个心跳
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    frames_dir = Path(tmpdir) / "frames"
+                    frames_dir.mkdir()
+                    # 关键：本 part 的所有帧都用 only_layer=layer_key 渲染，
+                    # 只画它自己，其他组件哪怕叠在矩形内也不会出现在导出视频里
+                    self._render_frames_to(frames_dir, fps, duration_s,
+                                            progress_cb, workers,
+                                            max_duration_s,
+                                            only_layer=layer_key)
                     x, y, w, h = (int(round(float(v) * ss)) for v in rect)
                     cx = max(0, min(self.width - 2, x))
                     cy = max(0, min(self.height - 2, y))
@@ -2557,7 +2592,7 @@ class Renderer:
     def _render_frames_parallel(self, idx_list, frames_dir: Path,
                                 total_frames: int, workers: int,
                                 progress_cb=None, hr_times=None,
-                                beat_times=None):
+                                beat_times=None, only_layer=None):
         """多进程并行渲染帧。子进程通过 pickle 快照重建 Renderer（无 GIL 争抢）。
 
         帧先落盘 PNG、再统一由 ffmpeg 封装：两条流水线可互相重叠
@@ -2571,7 +2606,8 @@ class Renderer:
             pool = ctx.Pool(workers, initializer=_worker_init,
                             initargs=(self, frames_dir))
             tasks = [(f, idx_list[f], hr_times[f] if hr_times else None,
-                      beat_times[f] if beat_times else None)
+                      beat_times[f] if beat_times else None,
+                      only_layer)
                      for f in range(total_frames)]
             done = 0
             for _ in pool.imap(_worker_render_one, tasks, chunksize=4):
@@ -2598,9 +2634,10 @@ def _worker_init(renderer: Renderer, frames_dir: Path):
 
 
 def _worker_render_one(task) -> int:
-    f, idx, hr_time, beat_time = task
+    f, idx, hr_time, beat_time, only_layer = task
     frame = _WORKER_RENDERER.render_frame(idx, hr_time=hr_time,
-                                          beat_time=beat_time)
+                                          beat_time=beat_time,
+                                          only_layer=only_layer)
     # 中间帧用完即删，低压缩级别（1）大幅加快 PNG 保存
     frame.save(_WORKER_FRAMES_DIR / f"frame_{f:05d}.png", compress_level=1)
     return f
