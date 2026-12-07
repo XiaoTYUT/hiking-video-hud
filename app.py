@@ -4824,9 +4824,56 @@ class MainWindow(QMainWindow):
                 parts.append(("dashboard_07_心率卡", box, "heart"))
         return parts
 
+    def _ask_export_parts(self, parts: list):
+        """弹窗勾选要导出的分件；默认全选。返回选中列表，取消返回 None。"""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("选择要导出的分件")
+        dlg.setMinimumWidth(340)
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel("勾选要单独导出的组件（默认全部勾选）："))
+        checks = []
+        for name, rect, key in parts:
+            cb = QCheckBox(name.split("_", 2)[-1])
+            cb.setChecked(True)
+            lay.addWidget(cb)
+            checks.append((cb, (name, rect, key)))
+        row = QHBoxLayout()
+        btn_all = QPushButton("全选")
+        btn_none = QPushButton("全不选")
+        row.addWidget(btn_all)
+        row.addWidget(btn_none)
+        row.addStretch(1)
+        lay.addLayout(row)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("开始导出")
+        bb.button(QDialogButtonBox.Cancel).setText("取消")
+        lay.addWidget(bb)
+
+        def _set_all(v):
+            for cb, _p in checks:
+                cb.setChecked(v)
+
+        btn_all.clicked.connect(lambda: _set_all(True))
+        btn_none.clicked.connect(lambda: _set_all(False))
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        if dlg.exec_() != QDialog.Accepted:
+            return None
+        return [p for cb, p in checks if cb.isChecked()]
+
     def on_export_parts(self):
         """选目录 → 建时间戳文件夹 → 把当前显示的组件各导出一个透明 MOV。"""
         if self.renderer is None:
+            return
+        parts = self._collect_part_rects(self.renderer)
+        if not parts:
+            QMessageBox.information(self, "提示", "当前没有可导出的仪表盘组件")
+            return
+        parts = self._ask_export_parts(parts)
+        if parts is None:
+            return
+        if not parts:
+            QMessageBox.information(self, "提示", "请至少勾选一个组件")
             return
         start_dir = self._last_save_dir
         if not start_dir or not Path(start_dir).is_dir():
@@ -4848,10 +4895,6 @@ class MainWindow(QMainWindow):
         while out_dir.exists():
             out_dir = parent / f"{base_dir}_{n}"
             n += 1
-        parts = self._collect_part_rects(self.renderer)
-        if not parts:
-            QMessageBox.information(self, "提示", "当前没有可导出的仪表盘组件")
-            return
         fps = self.spin_fps.value()
         dur = self._default_duration_seconds()
         rscale = self.combo_render_scale.currentData() or 1
