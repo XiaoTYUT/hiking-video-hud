@@ -3769,18 +3769,57 @@ class MainWindow(QMainWindow):
             dot.setPen(QPen(QColor(255, 255, 255, 220), 2))
             dot.setAcceptedMouseButtons(Qt.NoButton)
             dot.setFlag(QGraphicsItem.ItemIsSelectable, False)
-            # 标签：半透明黑底条(胶囊) + 白字（与视频端一致，任何背景高对比）
+            # 路牌：圆点向上立一根柱子，柱顶横牌随文字长度自动加宽，远端为箭头尖
             adv = fm.horizontalAdvance(name)
-            if side == NODE_SIDE_LEFT:
-                bar_left = x - node_r - 4 - 6 - adv      # 标签右边缘让开圆点
+            th = float(fm.height())
+            fpx = float(self.renderer.node_font_size)
+            pad_x = max(6.0, fpx * 0.35)
+            pad_y = max(4.0, fpx * 0.20)
+            bh = max(th + pad_y * 2, fpx * 1.2)
+            tip = bh * 0.45
+            post_w = max(2.0, fpx * 0.07)
+            post_h = max(5.0, fpx * 0.55)
+            # 优先立柱朝上；贴近画框顶部时自动改成朝下，避免路牌被裁掉
+            need = node_r + post_h + bh
+            if y - need >= 0 or y + need > self.renderer.height:
+                board_bottom = y - node_r - post_h
+                post_y0, post_y1 = y - node_r, board_bottom
             else:
-                bar_left = x + node_r + 4 - 6
-            bar = QRectF(bar_left, y - 22 - 4, adv + 12, fm.height() + 8)
+                board_top = y + node_r + post_h
+                board_bottom = board_top + bh
+                post_y0, post_y1 = y + node_r, board_top
+            cy = board_bottom - bh / 2
+            if side == NODE_SIDE_LEFT:
+                near = x - post_w / 2
+                far = near - (adv + pad_x * 2 + tip)
+                pts = [QPointF(near, cy - bh / 2), QPointF(far + tip, cy - bh / 2),
+                       QPointF(far, cy), QPointF(far + tip, cy + bh / 2),
+                       QPointF(near, cy + bh / 2)]
+                tx = far + tip + pad_x
+            else:
+                near = x + post_w / 2
+                far = near + adv + pad_x * 2 + tip
+                pts = [QPointF(near, cy - bh / 2), QPointF(far - tip, cy - bh / 2),
+                       QPointF(far, cy), QPointF(far - tip, cy + bh / 2),
+                       QPointF(near, cy + bh / 2)]
+                tx = near + pad_x
+            post_bg = QGraphicsLineItem(x, post_y0, x, post_y1,
+                                        self.trajectory_item)
+            post_bg.setPen(QPen(node_c, post_w + 2, Qt.SolidLine, Qt.RoundCap))
+            post_bg.setAcceptedMouseButtons(Qt.NoButton)
+            post_fg = QGraphicsLineItem(x, post_y0, x, post_y1,
+                                        self.trajectory_item)
+            post_fg.setPen(QPen(QColor(52, 40, 28, 235), post_w,
+                                Qt.SolidLine, Qt.RoundCap))
+            post_fg.setAcceptedMouseButtons(Qt.NoButton)
             bp = QPainterPath()
-            bp.addRoundedRect(bar, bar.height() / 2, bar.height() / 2)
+            bp.moveTo(pts[0])
+            for pt in pts[1:]:
+                bp.lineTo(pt)
+            bp.closeSubpath()
             bg = QGraphicsPathItem(bp, self.trajectory_item)
-            bg.setPen(QPen(Qt.NoPen))
-            bg.setBrush(QBrush(QColor(0, 0, 0, 115)))
+            bg.setPen(QPen(node_c, 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            bg.setBrush(QBrush(QColor(52, 40, 28, 214)))
             bg.setAcceptedMouseButtons(Qt.NoButton)
             bg.setFlag(QGraphicsItem.ItemIsSelectable, False)
             # 白字（用文字项而非路径：文字项按屏幕分辨率栅格化，
@@ -3791,23 +3830,21 @@ class MainWindow(QMainWindow):
             label.setFont(f)
             label.setPen(QPen(Qt.NoPen))
             label.setBrush(QBrush(QColor(255, 255, 255, max(0, min(255, alpha)))))
-            # 对齐视频端文字左上角锚点（靠右：圆点右侧起排；靠左：右对齐到圆点左侧）
+            # 文字在路牌内垂直居中，水平从远离箭头尖的一端起排
             lb = label.boundingRect()
-            if side == NODE_SIDE_LEFT:
-                tx = x - node_r - 4 - adv
-            else:
-                tx = x + node_r + 4
-            label.setPos(tx - lb.left(), y - 22 - lb.top())
+            label.setPos(tx - lb.left(), cy - th / 2 - lb.top())
             label.setAcceptedMouseButtons(Qt.NoButton)
             label.setFlag(QGraphicsItem.ItemIsSelectable, False)
             # 三个图元都以「圆点中心」为缩放锚点：关闭「节点随轨迹缩放」时
             # 统一按 1/轨迹缩放反向补偿，圆点与字号固定在原大小，位置仍跟随轨迹
             # 文字项的锚点要换算到它自己的局部坐标（局部原点 = label.pos()）
             dot.setTransformOriginPoint(x, y)
+            post_bg.setTransformOriginPoint(x, y)
+            post_fg.setTransformOriginPoint(x, y)
             bg.setTransformOriginPoint(x, y)
             label.setTransformOriginPoint(x - label.pos().x(), y - label.pos().y())
-            self._node_scale_items.extend([dot, bg, label])
-            self._node_items.extend([dot, bg, label])
+            self._node_scale_items.extend([dot, post_bg, post_fg, bg, label])
+            self._node_items.extend([dot, post_bg, post_fg, bg, label])
         self._apply_node_scale_compensation()
         self._rebuild_position_preview()
         self.scene.update()
@@ -4798,22 +4835,22 @@ class MainWindow(QMainWindow):
         # 把它从轨迹折线外扩出去，避免分件导出时把中文名字截掉一半
         nts = ts if getattr(r, "node_scale_with_track", True) else 1.0
         char_w = float(r.node_font_size) * nts          # 中文每个字 ≈ 一个全角字宽
-        pad_x_node = 6.0 * nts                           # 标签胶囊左右 padding
-        gap = (float(r.node_radius) + 4.0) * nts          # 圆点到标签起点的间距
-        label_top = 22.0 * nts                            # 标签在圆点上方 22px
+        pad_x_node = 6.0 * nts                           # 路牌左右 padding
+        sign_h = float(r.node_font_size) * nts * 1.6 + 8.0 * nts
+        tip = sign_h * 0.45                               # 路牌箭头尖
+        post_h = float(r.node_font_size) * nts * 0.55     # 立柱高度
         for name, nx, ny, side in r.get_node_projected():
-            tw = char_w * max(1, len(name)) + pad_x_node * 2.0
-            # 文字胶囊的垂直范围：圆点上方 label_top 起，往下覆盖字高 + pad
-            ly0 = ny - label_top - float(r.node_font_size) * nts * 0.6
-            ly1 = ny - label_top + float(r.node_font_size) * nts * 0.6
+            tw = char_w * max(1, len(name)) + pad_x_node * 2.0 + tip
+            # 路牌可能在圆点上方或下方（贴边时自动翻转），上下都留足
+            reach = float(r.node_radius) * nts + post_h + sign_h
+            ly0 = ny - reach
+            ly1 = ny + reach
             if side == "left":
-                # 靠左：标签右边缘 = nx - gap，向左伸 tw
-                lx0 = nx - gap - tw
-                lx1 = nx - gap
+                lx0 = nx - tw
+                lx1 = nx
             else:
-                # 靠右：标签左边缘 = nx + gap，向右伸 tw
-                lx0 = nx + gap
-                lx1 = nx + gap + tw
+                lx0 = nx
+                lx1 = nx + tw
             bx0 = min(bx0, lx0); bx1 = max(bx1, lx1)
             by0 = min(by0, ly0); by1 = max(by1, ly1)
         box = clip(bx0, by0, bx1 - bx0, by1 - by0, pad)
