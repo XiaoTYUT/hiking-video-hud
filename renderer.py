@@ -1068,6 +1068,10 @@ def _climber_marker(height: int, t_seconds: float):
 NODE_SIDE_LEFT = "left"
 NODE_SIDE_RIGHT = "right"
 
+# 关键节点种类：track = 轨迹画布与时间条都显示；timebar = 只在时间海拔条显示
+NODE_KIND_TRACK = "track"
+NODE_KIND_TIMEBAR = "timebar"
+
 
 def node_side(node) -> str:
     """节点标签方向（"left" / "right"）：兼容旧的三元组（默认靠右）。"""
@@ -1076,15 +1080,23 @@ def node_side(node) -> str:
     return NODE_SIDE_RIGHT
 
 
+def node_kind(node) -> str:
+    """节点种类：timebar = 只在时间海拔条显示；其余（含旧数据）按轨迹节点处理。"""
+    if len(node) >= 5 and str(node[4]).strip().lower() in (
+            "timebar", "time_bar", "bar", "时间条", "仅时间条"):
+        return NODE_KIND_TIMEBAR
+    return NODE_KIND_TRACK
+
+
 def normalize_key_nodes(nodes) -> list:
-    """统一成 (名称, 经度, 纬度, 方向) 四元组，跳过解析失败的条目。"""
+    """统一成 (名称, 经度, 纬度, 方向, 种类) 五元组，跳过解析失败的条目。"""
     out = []
     for n in nodes or []:
         try:
             name, lon, lat = str(n[0]), float(n[1]), float(n[2])
         except (TypeError, ValueError, IndexError):
             continue
-        out.append((name, lon, lat, node_side(n)))
+        out.append((name, lon, lat, node_side(n), node_kind(n)))
     return out
 
 
@@ -1657,10 +1669,15 @@ class Renderer:
         return out
 
     def get_node_projected(self) -> List[Tuple[str, float, float, str]]:
-        """关键节点（名称 + 画布坐标 + 标签方向，已含用户轨迹变换）。"""
+        """画布上显示的关键节点（名称 + 画布坐标 + 标签方向，已含轨迹变换）。
+
+        仅时间条的节点（node_kind == "timebar"）不参与轨迹图层绘制。
+        """
         cx, cy = self.trajectory_center
         out = []
         for node in self.key_nodes:
+            if node_kind(node) == NODE_KIND_TIMEBAR:
+                continue
             name, lon, lat = node[0], node[1], node[2]
             x, y = self._project(lon, lat)
             nx = cx + (x - cx) * self.trajectory_scale + self.trajectory_offset[0]
@@ -1763,11 +1780,13 @@ class Renderer:
         xs = [p[0] for p in projected]
         ys = [p[1] for p in projected]
         pad = max(24.0 * ts * ss, self.position_size * ts * ss * 0.7)
-        if self.key_nodes:
+        track_nodes = [n for n in self.key_nodes
+                       if node_kind(n) != NODE_KIND_TIMEBAR]
+        if track_nodes:
             fpx = max(9, int(round(self.node_font_size * nts * ss)))
             font = load_font(fpx)
             max_tw = 0
-            for name, *_ in self.key_nodes:
+            for name, *_ in track_nodes:
                 bb = font.getbbox(name)
                 max_tw = max(max_tw, bb[2] - bb[0])
             pad = max(pad, max_tw + (self.node_radius + 18) * nts * ss,

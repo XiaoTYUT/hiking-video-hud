@@ -332,12 +332,14 @@ def merge_style(data: dict) -> None:
 
 
 def _nodes_list(nodes) -> list:
-    """节点 → JSON 友好结构；带方向时保留第 4 位（兼容旧的三元组）。"""
+    """节点 → JSON 友好结构；带方向/种类时保留第 4、5 位（兼容旧三元组）。"""
     out = []
     for n in (nodes or []):
         row = [str(n[0]), float(n[1]), float(n[2])]
         if len(n) >= 4:
             row.append(str(n[3]))
+        if len(n) >= 5:
+            row.append(str(n[4]))
         out.append(row)
     return out
 

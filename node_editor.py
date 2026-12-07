@@ -19,8 +19,8 @@ from io import BytesIO
 from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt5.QtGui import (QBrush, QColor, QFont, QFontMetrics, QPainter,
                          QPainterPath, QPen, QPixmap, QPolygonF, QTransform)
-from PyQt5.QtWidgets import (QApplication, QDialog, QDialogButtonBox,
-                             QGraphicsEllipseItem,
+from PyQt5.QtWidgets import (QApplication, QComboBox, QDialog,
+                             QDialogButtonBox, QGraphicsEllipseItem,
                              QGraphicsPathItem, QGraphicsPixmapItem,
                              QGraphicsPolygonItem, QGraphicsScene,
                              QGraphicsTextItem, QGraphicsView, QGroupBox,
@@ -29,8 +29,9 @@ from PyQt5.QtWidgets import (QApplication, QDialog, QDialogButtonBox,
 
 from renderer import (Renderer, _fetch_tile, _lonlat_to_webmerc_px,
                       _webmerc_px_to_lonlat, _wgs84_to_gcj02,
-                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT, node_side,
-                      normalize_key_nodes)
+                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT,
+                      NODE_KIND_TRACK, NODE_KIND_TIMEBAR,
+                      node_side, node_kind, normalize_key_nodes)
 
 
 # ─────────────────────── 关键节点编辑对话框 ───────────────────────
@@ -119,18 +120,26 @@ class NodeView(QGraphicsView):
 
 
 class NodeMarkItem(QGraphicsEllipseItem):
-    """关键节点标记（带名称标签）：双击切换标签左右，左键删除。"""
+    """关键节点标记（带名称标签）：双击切换标签左右，左键删除。
 
-    def __init__(self, name: str, x: float, y: float, dlg, side: str = NODE_SIDE_RIGHT):
+    仅时间条节点用蓝色标记区分（不在轨迹画布显示）。
+    """
+
+    def __init__(self, name: str, x: float, y: float, dlg,
+                 side: str = NODE_SIDE_RIGHT, kind: str = NODE_KIND_TRACK):
         r = 10
         super().__init__(x - r, y - r, 2 * r, 2 * r)
         self._name = name
         self._cx, self._cy = x, y
         self._side = side
+        self._kind = kind
         self.dlg = dlg
         self.setTransformOriginPoint(x, y)
-        c = dlg._node_color
-        self.setBrush(QBrush(QColor(c.red(), c.green(), c.blue(), 235)))
+        if kind == NODE_KIND_TIMEBAR:
+            self.setBrush(QBrush(QColor(80, 170, 255, 235)))
+        else:
+            c = dlg._node_color
+            self.setBrush(QBrush(QColor(c.red(), c.green(), c.blue(), 235)))
         self.setPen(QPen(QColor(255, 255, 255, 235), 2))
         self.setZValue(10)
         # 名称标签：半透明黑底胶囊 + 白字（方向与视频端一致）
@@ -163,7 +172,9 @@ class NodeMarkItem(QGraphicsEllipseItem):
         tp_item.setPos(bx + 6, by + 4 + fm.ascent())
         tp_item.setAcceptedMouseButtons(Qt.NoButton)
         side_txt = "靠左" if side == NODE_SIDE_LEFT else "靠右"
-        self.setToolTip(f"节点「{name}」（标签{side_txt}）\n"
+        kind_txt = ("仅时间条（不在轨迹画布显示）"
+                    if kind == NODE_KIND_TIMEBAR else "轨迹节点")
+        self.setToolTip(f"节点「{name}」· {kind_txt}（标签{side_txt}）\n"
                         "双击：切换标签左右\n左键单击：删除")
 
 
@@ -289,8 +300,9 @@ class _MapLayerMixin:
 class NodeEditorDialog(QDialog, _MapLayerMixin):
     """关键节点编辑器：JSON 输入 + 右键点击轨迹添加 + 地图背景。
 
-    - 数据模型：nodes = [(name, lon, lat, side), ...]，side = "left"/"right"
-    - 右键点击轨迹附近 → 吸附最近轨迹点 → 弹窗命名 → 添加
+    - 数据模型：nodes = [(name, lon, lat, side, kind), ...]，
+      side = "left"/"right"，kind = "track"（轨迹+时间条）/ "timebar"（仅时间条）
+    - 右键点击轨迹附近 → 吸附最近轨迹点 → 弹窗命名 → 添加（种类按顶部下拉框）
     - 左键点击已有节点 → 删除；双击节点 → 切换标签靠左/靠右
     - JSON 输入框：实时解析并刷新预览
     - 确定：写回 renderer.key_nodes
@@ -316,6 +328,17 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
                      "下方 JSON 框可直接编辑（修改后点「应用 JSON」刷新预览）")
         tip.setWordWrap(True)
         lay.addWidget(tip)
+
+        # 新增节点种类：轨迹节点（画布+时间条）/ 仅时间条节点（不在轨迹画布显示）
+        row_kind = QHBoxLayout()
+        row_kind.addWidget(QLabel("新增节点种类："))
+        self.combo_kind = QComboBox()
+        self.combo_kind.addItem("轨迹节点（轨迹画布+时间海拔条）", NODE_KIND_TRACK)
+        self.combo_kind.addItem("仅时间条节点（不在轨迹画布显示）",
+                                NODE_KIND_TIMEBAR)
+        row_kind.addWidget(self.combo_kind)
+        row_kind.addStretch()
+        lay.addLayout(row_kind)
 
         # 轨迹预览（带地图）
         self.scene = QGraphicsScene()
@@ -448,12 +471,16 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
         for node in self.nodes:
             name, lon, lat = node[0], node[1], node[2]
             x, y = r._project(lon, lat)
-            item = NodeMarkItem(name, x, y, self, node_side(node))
+            item = NodeMarkItem(name, x, y, self, node_side(node),
+                                node_kind(node))
             self.scene.addItem(item)
             self._node_items.append(item)
         self._update_marker_scale()
         if hasattr(self, "lbl_count"):
-            self.lbl_count.setText(f"共 {len(self.nodes)} 个节点")
+            n_bar = sum(1 for n in self.nodes
+                        if node_kind(n) == NODE_KIND_TIMEBAR)
+            extra = f"（其中仅时间条 {n_bar} 个）" if n_bar else ""
+            self.lbl_count.setText(f"共 {len(self.nodes)} 个节点{extra}")
 
     def try_add_node_at(self, scene_pos) -> bool:
         """右键：吸附最近轨迹点 → 弹窗命名 → 添加节点。"""
@@ -481,7 +508,8 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
         if not ok:
             return False
         name = name.strip() or default_name
-        self.nodes.append((name, lon, lat, NODE_SIDE_RIGHT))
+        kind = self.combo_kind.currentData() or NODE_KIND_TRACK
+        self.nodes.append((name, lon, lat, NODE_SIDE_RIGHT, kind))
         self._rebuild_node_items()
         self._sync_json_from_nodes()
         return True
@@ -509,10 +537,11 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
         """切换该节点标签的靠左/靠右。"""
         if not (0 <= idx < len(self.nodes)):
             return False
-        name, lon, lat, side = self.nodes[idx]
-        new_side = (NODE_SIDE_RIGHT if side == NODE_SIDE_LEFT
+        node = self.nodes[idx]
+        name, lon, lat = node[0], node[1], node[2]
+        new_side = (NODE_SIDE_RIGHT if node_side(node) == NODE_SIDE_LEFT
                     else NODE_SIDE_LEFT)
-        self.nodes[idx] = (name, lon, lat, new_side)
+        self.nodes[idx] = (name, lon, lat, new_side, node_kind(node))
         self._rebuild_node_items()
         self._sync_json_from_nodes()
         return True
@@ -525,10 +554,11 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
     # ── JSON 同步 ──
 
     def _sync_json_from_nodes(self):
-        """nodes → JSON 文本框（带 side，缺省即靠右）。"""
+        """nodes → JSON 文本框（带 side / kind，缺省即靠右、轨迹节点）。"""
         self.txt_json.setPlainText(json.dumps(
-            [{"name": a, "lon": b, "lat": c, "side": d}
-             for a, b, c, d in self.nodes],
+            [{"name": n[0], "lon": n[1], "lat": n[2],
+              "side": node_side(n), "kind": node_kind(n)}
+             for n in self.nodes],
             ensure_ascii=False, indent=1))
 
     def _apply_json_to_preview(self):
@@ -574,7 +604,9 @@ class NodeEditorDialog(QDialog, _MapLayerMixin):
             side = (NODE_SIDE_LEFT
                     if side_v is not None and str(side_v).strip().lower()
                     in ("left", "l", "左") else NODE_SIDE_RIGHT)
-            nodes.append((name, lon, lat, side))
+            kind_v = _pick(item, ["kind", "type", "种类"])
+            kind = node_kind((name, lon, lat, side, kind_v))
+            nodes.append((name, lon, lat, side, kind))
         self.nodes = nodes
         self._rebuild_node_items()
 

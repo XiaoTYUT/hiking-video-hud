@@ -44,8 +44,8 @@ from renderer import (Renderer, format_duration,
                       PANEL_BASE_W, PANEL_TOP_PAD, PANEL_ROW_H,
                       PANEL_LAST_H, PANEL_BOTTOM_PAD,
                       _donkey_marker,
-                      node_side, normalize_key_nodes,
-                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT)
+                      node_side, node_kind, normalize_key_nodes,
+                      NODE_SIDE_LEFT, NODE_SIDE_RIGHT, NODE_KIND_TIMEBAR)
 from gauge_paint import paint_gauge
 from dashboard_paint import paint_panel
 from dashboard_skia import (hr_hit_regions, hr_move_element, hr_scale_element,
@@ -3778,6 +3778,8 @@ class MainWindow(QMainWindow):
         f.setPixelSize(self.renderer.node_font_size)   # 常规字重（与视频端 msyh 一致，WYSIWYG）
         fm = QFontMetrics(f)
         for node in self.renderer.key_nodes:
+            if node_kind(node) == NODE_KIND_TIMEBAR:
+                continue        # 仅时间条节点不在轨迹画布显示
             name, lon, lat = node[0], node[1], node[2]
             side = node_side(node)
             x, y = self.renderer._project(lon, lat)

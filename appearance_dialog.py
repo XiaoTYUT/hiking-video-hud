@@ -28,7 +28,8 @@ from PyQt5.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
 
 import hud_style as HS
 from renderer import (GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
-                      RING_PROGRESS_DEFAULT, node_side, NODE_SIDE_LEFT,
+                      RING_PROGRESS_DEFAULT, node_side, node_kind,
+                      NODE_SIDE_LEFT, NODE_KIND_TIMEBAR,
                       normalize_time_bar_value)
 
 # 以百分比显示的缩放项（Renderer 里存的是 0.1~6 的倍率）
@@ -503,7 +504,10 @@ class AppearanceDialog(QDialog):
         for node in nodes:
             name, lon, lat = node[0], node[1], node[2]
             side = "左" if node_side(node) == NODE_SIDE_LEFT else "右"
-            item = QListWidgetItem(f"{name}   ({lon:.5f}, {lat:.5f})  标签靠{side}")
+            kind = (" · 仅时间条" if node_kind(node) == NODE_KIND_TIMEBAR
+                    else "")
+            item = QListWidgetItem(
+                f"{name}   ({lon:.5f}, {lat:.5f})  标签靠{side}{kind}")
             self.list_nodes.addItem(item)
 
     # ── 工程数据 ──
