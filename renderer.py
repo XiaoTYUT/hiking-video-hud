@@ -1765,7 +1765,7 @@ class Renderer:
             for name, *_ in self.key_nodes:
                 bb = font.getbbox(name)
                 max_tw = max(max_tw, bb[2] - bb[0])
-            pad = max(pad, max_tw + fpx * 1.5,
+            pad = max(pad, max_tw + (self.node_radius + 18) * nts * ss,
                       (self.node_font_size * 2 + 30) * nts * ss)
         x0 = max(0, int(math.floor(min(xs) - pad)))
         y0 = max(0, int(math.floor(min(ys) - pad)))
@@ -1832,66 +1832,29 @@ class Renderer:
                                    max(1.0, 2 * ss),
                                    skia.Paint.kRound_Cap)
             text_a = _pct_alpha(self.node_text_alpha_pct)
+            text_a_export = int(round(text_a * 0.7))
             for name, gx, gy, side in self.get_node_projected():
                 c.drawCircle(gx, gy, node_r, node_fill)
                 c.drawCircle(gx, gy, node_r, node_outline)
-                # 路牌：立柱从圆点向上，横牌随文字长度自动加宽，远端做成箭头尖
-                tw = _text_w(name, font_px)
+                ty = gy - 22 * nts * ss
+                tb = _text_w(name, font_px)
+                pad_x = 6 * nts * ss
+                pad_y = 4 * nts * ss
+                if side == NODE_SIDE_LEFT:
+                    x1 = gx - (self.node_radius + 4) * nts * ss
+                    tx = x1 - tb - pad_x
+                else:
+                    tx = gx + (self.node_radius + 4) * nts * ss
                 asc = _text_asc(font_px)
                 desc = _text_h(font_px) - asc
-                th = max(1.0, asc + desc)
-                pad_x = max(6.0, font_px * 0.35)
-                pad_y = max(4.0, font_px * 0.20)
-                bh = max(th + pad_y * 2, font_px * 1.2)
-                tip = bh * 0.45
-                post_w = max(2.0, font_px * 0.07)
-                post_h = max(5.0, font_px * 0.55)
-                # 优先立柱朝上；贴近画框顶部时自动改成朝下，避免路牌被裁掉
-                need = node_r + post_h + bh
-                if gy - need >= 0 or gy + need > self.height:
-                    board_bottom = gy - node_r - post_h
-                    post_y0, post_y1 = gy - node_r, board_bottom
-                else:
-                    board_top = gy + node_r + post_h
-                    board_bottom = board_top + bh
-                    post_y0, post_y1 = gy + node_r, board_top
-                cy = board_bottom - bh / 2
-                if side == NODE_SIDE_LEFT:
-                    near = gx - post_w / 2
-                    far = near - (tw + pad_x * 2 + tip)
-                    pts = [(near, cy - bh / 2), (far + tip, cy - bh / 2),
-                           (far, cy), (far + tip, cy + bh / 2),
-                           (near, cy + bh / 2)]
-                    tx = far + tip + pad_x
-                else:
-                    near = gx + post_w / 2
-                    far = near + tw + pad_x * 2 + tip
-                    pts = [(near, cy - bh / 2), (far - tip, cy - bh / 2),
-                           (far, cy), (far - tip, cy + bh / 2),
-                           (near, cy + bh / 2)]
-                    tx = near + pad_x
-                ty = cy - th / 2
-                # 立柱：先画节点色描边，再叠深色内芯
-                c.drawLine(gx, post_y0, gx, post_y1,
-                           _stroke(_c(self.node_color + (220,)),
-                                   post_w + max(1.0, 2 * ss),
-                                   skia.Paint.kRound_Cap))
-                c.drawLine(gx, post_y0, gx, post_y1,
-                           _stroke(_c((52, 40, 28, 235)), post_w,
-                                   skia.Paint.kRound_Cap))
-                sign = skia.Path()
-                sign.moveTo(pts[0][0], pts[0][1])
-                for vx, vy in pts[1:]:
-                    sign.lineTo(vx, vy)
-                sign.close()
-                c.drawPath(sign, _fill(_c((52, 40, 28, 214))))
-                border = _stroke(_c(self.node_color + (235,)),
-                                 max(1.2, font_px * 0.05),
-                                 skia.Paint.kRound_Cap)
-                border.setStrokeJoin(skia.Paint.kRound_Join)
-                c.drawPath(sign, border)
+                x0, y0 = tx - pad_x, ty - pad_y
+                x1, y1 = tx + tb + pad_x, ty + asc + desc + pad_y
+                bar_h = max(1.0, y1 - y0)
+                c.drawRoundRect(skia.Rect.MakeLTRB(x0, y0, x1, y1),
+                                bar_h / 2.0, bar_h / 2.0,
+                                _fill(_c((0, 0, 0, int(round(115 * 0.6))))))
                 _text(c, name, tx, ty, font_px,
-                      _c((255, 255, 255, text_a)))
+                      _c((255, 255, 255, text_a_export)))
 
     def _paint_position_marker(self, img: Image.Image, idx: int,
                                projected, ss: int) -> None:
