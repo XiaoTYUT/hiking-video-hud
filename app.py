@@ -79,6 +79,7 @@ _PROJECT_FIELDS = (
     "time_bar_border_color", "time_bar_border_alpha",
     "time_bar_walk_color", "time_bar_unwalk_alpha",
     "time_bar_area", "time_bar_area_alpha", "time_bar_line_w",
+    "time_bar_walk_fill_h", "time_bar_walk_fill_alpha",
     "time_bar_node_style", "time_bar_node_alpha",
     "time_bar_node_font_size",
     "time_bar_marker_size",
@@ -5151,6 +5152,11 @@ class MainWindow(QMainWindow):
                               if self.renderer else True),
             "time_bar_area_alpha": (self.renderer.time_bar_area_alpha
                                     if self.renderer else 16.0),
+            "time_bar_walk_fill_h": (self.renderer.time_bar_walk_fill_h
+                                     if self.renderer else 0.0),
+            "time_bar_walk_fill_alpha": (
+                self.renderer.time_bar_walk_fill_alpha
+                if self.renderer else 100.0),
             "time_bar_line_w": (self.renderer.time_bar_line_w
                                 if self.renderer else 3.0),
             "time_bar_node_style": (self.renderer.time_bar_node_style

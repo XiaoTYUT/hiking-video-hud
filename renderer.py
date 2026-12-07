@@ -1227,6 +1227,9 @@ class Renderer:
         self.time_bar_unwalk_alpha: float = 60.0
         self.time_bar_area: bool = True
         self.time_bar_area_alpha: float = 16.0
+        # 已走面积涂色：额外向下延伸高度（px，0=只填到条底）与不透明度
+        self.time_bar_walk_fill_h: float = 0.0
+        self.time_bar_walk_fill_alpha: float = 100.0
         self.time_bar_line_w: float = 3.0
         self.time_bar_node_style: str = "dashed"   # solid / dashed / dotted
         self.time_bar_node_alpha: float = 30.0
@@ -1567,6 +1570,8 @@ class Renderer:
                        ("time_bar_unwalk_alpha", 60.0),
                        ("time_bar_area", True),
                        ("time_bar_area_alpha", 16.0),
+                       ("time_bar_walk_fill_h", 0.0),
+                       ("time_bar_walk_fill_alpha", 100.0),
                        ("time_bar_line_w", 3.0),
                        ("time_bar_node_style", "dashed"),
                        ("time_bar_node_alpha", 30.0),

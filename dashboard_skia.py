@@ -970,8 +970,11 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     cur_frac = r._time_bar_frac_at(idx_f)
     cur_x = x0 + max(0.0, min(1.0, cur_frac)) * (x1 - x0)
     cur_y = _curve_y_at(pts, cur_x)
+    # 已走涂色可向下延伸超出条体（配置为画布像素，按超采样倍率换算）
+    fill_extra = int(round(
+        max(0.0, float(getattr(r, "time_bar_walk_fill_h", 0.0))) * ss))
 
-    surf = _surface(pw, ph + head)
+    surf = _surface(pw, ph + head + fill_extra)
     c = surf.getCanvas()
     _src_image(c, base)
     c.translate(0, head)
@@ -979,15 +982,18 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     walked = [(px, py) for px, py in pts if px < cur_x]
     walked.append((cur_x, cur_y))
     if len(walked) >= 2:
-        # 已走面积（走到哪里，下方全部填成不透明颜色）
+        # 已走面积（走到哪里，下方涂满；高度/不透明度可配置）
         if r.time_bar_area:
             c.save()
-            c.clipRect(skia.Rect.MakeLTRB(x0, y0 - k, cur_x, y1 + 1))
+            c.clipRect(skia.Rect.MakeLTRB(x0, y0 - k, cur_x,
+                                          y1 + 1 + fill_extra))
             wa = _quad_path(walked)
-            wa.lineTo(cur_x, y1)
-            wa.lineTo(x0, y1)
+            wa.lineTo(cur_x, y1 + fill_extra)
+            wa.lineTo(x0, y1 + fill_extra)
             wa.close()
-            c.drawPath(wa, _fill(_c(tuple(r.time_bar_walk_color), 255)))
+            alpha = _pct_alpha(
+                float(getattr(r, "time_bar_walk_fill_alpha", 100.0)))
+            c.drawPath(wa, _fill(_c(tuple(r.time_bar_walk_color), alpha)))
             c.restore()
 
         # 已走曲线

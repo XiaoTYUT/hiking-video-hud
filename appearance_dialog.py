@@ -145,6 +145,7 @@ DEFAULTS = {
     "time_bar_border_color": (255, 255, 255), "time_bar_border_alpha": 14,
     "time_bar_walk_color": (24, 112, 74), "time_bar_unwalk_alpha": 60,
     "time_bar_area": True, "time_bar_area_alpha": 16, "time_bar_line_w": 3.0,
+    "time_bar_walk_fill_h": 0.0, "time_bar_walk_fill_alpha": 100.0,
     "time_bar_node_style": "dashed", "time_bar_node_alpha": 30,
     "time_bar_node_font_size": 18, "time_bar_marker_size": 34,
     "show_heart_card": True, "hr_card_style": "pulse",

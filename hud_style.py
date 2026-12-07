@@ -92,6 +92,8 @@ STYLE_GROUPS = [
         ("time_bar_unwalk_alpha", "未走曲线不透明度", "num", 0, 100, 1, 0),
         ("time_bar_area", "显示面积", "bool"),
         ("time_bar_area_alpha", "面积不透明度", "num", 0, 100, 1, 0),
+        ("time_bar_walk_fill_h", "已走涂色向下延伸(px)", "num", 0, 600, 5, 0),
+        ("time_bar_walk_fill_alpha", "已走涂色不透明度", "num", 0, 100, 1, 0),
         ("time_bar_line_w", "曲线线宽", "num", 1, 12, 0.5, 1),
         ("time_bar_node_style", "关键点线型", "combo",
          ["solid", "dashed", "dotted"]),
