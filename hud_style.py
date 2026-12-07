@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 
-from renderer import normalize_key_nodes
+from renderer import normalize_key_nodes, normalize_time_bar_value
 
 PANEL_FIELD_NAMES = ["当前海拔", "当前坡度", "累计爬升", "已行里程",
                      "当前配速", "运动耗时", "总耗时"]
@@ -252,6 +252,7 @@ def apply_style(r, cfg: dict, overlay: bool = False,
             continue
         if isinstance(val, list) and val and all(isinstance(x, int) for x in val):
             val = tuple(val)
+        val = normalize_time_bar_value(attr, val)
         setattr(r, attr, val)
 
     if overlay:

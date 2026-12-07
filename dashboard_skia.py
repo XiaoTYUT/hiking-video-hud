@@ -707,33 +707,80 @@ def _time_bar_key(r, ss: int):
 
 
 def _time_bar_curve_points(xs, ys, plot_w: float):
-    """把密集轨迹点按像素列聚合 → 平滑折线点，消除细密锯齿。"""
+    """重采样到像素列并做两轮滑动平均 → 平滑折线点，压掉锯齿。"""
     n = len(xs)
-    if n <= 2:
+    if n < 2:
         return list(zip(xs, ys))
-    target = max(8, int(plot_w * 1.5))
-    if n <= target:
+    x_start, x_end = xs[0], xs[-1]
+    span = x_end - x_start
+    if span <= 1e-6:
         return list(zip(xs, ys))
-    win = max(1, int(math.ceil(n / float(target))))
-    pts = []
-    for i in range(0, n, win):
-        j = min(n, i + win)
-        cnt = j - i
-        pts.append((sum(xs[i:j]) / cnt, sum(ys[i:j]) / cnt))
+    cols = max(8, int(round(plot_w)))
+    acc = [0.0] * cols
+    cnt = [0] * cols
+    for x, y in zip(xs, ys):
+        ci = int(round((x - x_start) / span * (cols - 1)))
+        ci = 0 if ci < 0 else (cols - 1 if ci >= cols else ci)
+        acc[ci] += y
+        cnt[ci] += 1
+    vals = [0.0] * cols
+    valid = []
+    for i in range(cols):
+        if cnt[i]:
+            vals[i] = acc[i] / cnt[i]
+            valid.append(i)
+    if not valid:
+        return list(zip(xs, ys))
+    # 稀疏列线性插值，端点用最近有效值填充
+    for i in range(0, valid[0]):
+        vals[i] = vals[valid[0]]
+    for i in range(valid[-1] + 1, cols):
+        vals[i] = vals[valid[-1]]
+    for a, b in zip(valid, valid[1:]):
+        if b - a > 1:
+            va, vb = vals[a], vals[b]
+            for i in range(a + 1, b):
+                vals[i] = va + (vb - va) * (i - a) / (b - a)
+
+    def _smooth(src, win):
+        half = max(1, win // 2)
+        out = [0.0] * len(src)
+        for i in range(len(src)):
+            a = max(0, i - half)
+            b = min(len(src), i + half + 1)
+            out[i] = sum(src[a:b]) / (b - a)
+        return out
+
+    win = max(3, int(round(cols * 0.018)) | 1)
+    vals = _smooth(vals, win)
+    vals = _smooth(vals, max(3, (win // 2) | 1))
+
+    step = 2 if cols > 600 else 1
+    pts = [(x_start, vals[0])]
+    for i in range(step, cols - 1, step):
+        pts.append((x_start + span * i / (cols - 1), vals[i]))
+    pts.append((x_end, vals[-1]))
     return pts
 
 
 def _quad_path(pts) -> "skia.Path":
-    """中点二次贝塞尔平滑折线（不过冲、贴数据）。"""
+    """Catmull-Rom 曲线（转三次贝塞尔）→ 平滑且贴数据。"""
     path = skia.Path()
     if not pts:
         return path
+    n = len(pts)
     path.moveTo(pts[0][0], pts[0][1])
-    for i in range(1, len(pts) - 1):
+    if n == 2:
+        path.lineTo(pts[1][0], pts[1][1])
+        return path
+    for i in range(n - 1):
+        x0, y0 = pts[max(0, i - 1)]
         x1, y1 = pts[i]
         x2, y2 = pts[i + 1]
-        path.quadTo(x1, y1, (x1 + x2) / 2.0, (y1 + y2) / 2.0)
-    path.lineTo(pts[-1][0], pts[-1][1])
+        x3, y3 = pts[min(n - 1, i + 2)]
+        c1x, c1y = x1 + (x2 - x0) / 6.0, y1 + (y2 - y0) / 6.0
+        c2x, c2y = x2 - (x3 - x1) / 6.0, y2 - (y3 - y1) / 6.0
+        path.cubicTo(c1x, c1y, c2x, c2y, x2, y2)
     return path
 
 
@@ -809,8 +856,8 @@ def _time_bar_base(r, ss: int):
         a_alpha = _pct_alpha(r.time_bar_area_alpha)
         shader = skia.GradientShader.MakeLinear(
             [skia.Point(0.0, y0), skia.Point(0.0, y1)],
-            [_c(tuple(r.time_bar_walk_color), a_alpha),
-             _c(tuple(r.time_bar_walk_color), 0)], [0.0, 1.0])
+            [_c((255, 255, 255), a_alpha),
+             _c((255, 255, 255), 0)], [0.0, 1.0])
         ap = _fill(skia.ColorSetARGB(255, 255, 255, 255))
         ap.setShader(shader)
         c.drawPath(area, ap)
@@ -830,7 +877,10 @@ def _time_bar_base(r, ss: int):
     style_n = str(getattr(r, "time_bar_node_style", "dashed"))
     dash_step = max(3.0, 5.0 * k)
     font_px = max(8.0, float(r.time_bar_node_font_size) * k)
-    last_right = -1e9
+    line_h = font_px * 1.18
+    row_top = [max(1.0, y0 - font_px - L["node_gap"]),
+               max(1.0, y0 - font_px - L["node_gap"]) + line_h]
+    last_right = [-1e9, -1e9]
     for name, frac, elev in marks:
         f = max(0.0, min(1.0, frac))
         nx = x0 + f * (x1 - x0)
@@ -849,11 +899,20 @@ def _time_bar_base(r, ss: int):
         tw = _text_w(name, font_px)
         # 文字整体限制在条内，端点名称自动往中间收，保证字显示完整
         tx = min(max(nx, x0 + tw / 2.0), x1 - tw / 2.0)
+        left = tx - tw / 2.0
+        fits = [left >= last_right[i] + L["node_gap"] for i in range(2)]
         at_end = f <= 1e-6 or f >= 1.0 - 1e-6
-        if not at_end and tx - tw / 2.0 < last_right + L["node_gap"]:
-            continue                      # 中间名称太挤，跳过避免叠字
-        last_right = max(last_right, tx + tw / 2.0)
-        _text(c, name, tx, max(1.0, y0 - font_px - L["node_gap"]), font_px,
+        if fits[0]:
+            row = 0
+        elif fits[1]:
+            row = 1
+        elif at_end:
+            # 端点名称必须显示：放到剩余空间更大的那一行
+            row = 0 if last_right[0] <= last_right[1] else 1
+        else:
+            continue                      # 中间名称两行都挤，跳过避免叠字
+        last_right[row] = max(last_right[row], tx + tw / 2.0)
+        _text(c, name, tx, row_top[row], font_px,
               _c((255, 255, 255, 240)), align="center",
               outline=_c((0, 0, 0, 180)), ow=stroke)
 

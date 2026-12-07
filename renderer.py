@@ -829,9 +829,21 @@ def elev_profile_range(elevs: List[float]) -> Tuple[float, float, float, float]:
 
 TIME_BAR_BG = (14, 18, 26)             # 半透明底条颜色（alpha 由用户配置）
 TIME_BAR_BORDER = (255, 255, 255)      # 底条细边框
-TIME_BAR_WALK = (255, 205, 80)         # 已走曲线（暖黄）
+TIME_BAR_WALK = (24, 112, 74)          # 已走痕迹（墨绿）
+TIME_BAR_WALK_LEGACY = (255, 205, 80)  # 旧版默认暖黄，读取旧配置时自动升级
 TIME_BAR_LINE = (255, 255, 255, 225)   # 未走曲线（白）
 TIME_BAR_NODE = (255, 255, 255)        # 关键点竖线/圆点
+
+
+def normalize_time_bar_value(key: str, val):
+    """旧版默认黄色自动升级为墨绿（仅命中完全相同的旧默认值）。"""
+    if key == "time_bar_walk_color":
+        try:
+            if tuple(int(v) for v in list(val)[:3]) == TIME_BAR_WALK_LEGACY:
+                return TIME_BAR_WALK
+        except (TypeError, ValueError, IndexError):
+            pass
+    return val
 
 
 def time_elev_bar_layout(w: float, h: float) -> dict:
@@ -1131,7 +1143,7 @@ class Renderer:
         self.time_bar_border_color: Tuple[int, int, int] = TIME_BAR_BORDER
         self.time_bar_border_alpha: float = 14.0
         self.time_bar_walk_color: Tuple[int, int, int] = TIME_BAR_WALK
-        self.time_bar_unwalk_alpha: float = 45.0
+        self.time_bar_unwalk_alpha: float = 60.0
         self.time_bar_area: bool = True
         self.time_bar_area_alpha: float = 16.0
         self.time_bar_line_w: float = 3.0
@@ -1471,7 +1483,7 @@ class Renderer:
                        ("time_bar_border_color", TIME_BAR_BORDER),
                        ("time_bar_border_alpha", 14.0),
                        ("time_bar_walk_color", TIME_BAR_WALK),
-                       ("time_bar_unwalk_alpha", 45.0),
+                       ("time_bar_unwalk_alpha", 60.0),
                        ("time_bar_area", True),
                        ("time_bar_area_alpha", 16.0),
                        ("time_bar_line_w", 3.0),

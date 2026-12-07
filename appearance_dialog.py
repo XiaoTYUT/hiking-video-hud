@@ -28,7 +28,8 @@ from PyQt5.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
 
 import hud_style as HS
 from renderer import (GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
-                      RING_PROGRESS_DEFAULT, node_side, NODE_SIDE_LEFT)
+                      RING_PROGRESS_DEFAULT, node_side, NODE_SIDE_LEFT,
+                      normalize_time_bar_value)
 
 # 以百分比显示的缩放项（Renderer 里存的是 0.1~6 的倍率）
 PERCENT_ATTRS = {"panel_scale", "trajectory_scale", "map_scale"}
@@ -142,7 +143,7 @@ DEFAULTS = {
     "show_time_elev_bar": False, "time_elev_bar_style": "strip",
     "time_bar_bg_color": (14, 18, 26), "time_bar_bg_alpha": 35,
     "time_bar_border_color": (255, 255, 255), "time_bar_border_alpha": 14,
-    "time_bar_walk_color": (255, 205, 80), "time_bar_unwalk_alpha": 45,
+    "time_bar_walk_color": (24, 112, 74), "time_bar_unwalk_alpha": 60,
     "time_bar_area": True, "time_bar_area_alpha": 16, "time_bar_line_w": 3.0,
     "time_bar_node_style": "dashed", "time_bar_node_alpha": 30,
     "time_bar_node_font_size": 18, "time_bar_marker_size": 34,
@@ -510,7 +511,7 @@ class AppearanceDialog(QDialog):
         for key, val in data.items():
             attr = HS.STYLE_ALIASES.get(key, key)
             if attr in self._controls or attr == "panel_fields":
-                self._values[attr] = val
+                self._values[attr] = normalize_time_bar_value(attr, val)
         for attr in self._controls:
             self._refresh_control(attr)
         fields = self._values.get("panel_fields")
@@ -532,6 +533,7 @@ class AppearanceDialog(QDialog):
                 continue
             if not hasattr(r, attr):
                 continue
+            val = normalize_time_bar_value(attr, val)
             setattr(r, attr, tuple(val) if isinstance(val, list) else val)
         r.hr_recompute()
 
