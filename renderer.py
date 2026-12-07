@@ -1749,99 +1749,161 @@ class Renderer:
 
         return img
 
+    def _track_aa_box(self, projected, ss: int):
+        """轨迹层绘制区域（含圆点/标签/当前位置标记的外扩）。"""
+        if not projected:
+            return None
+        ts = max(0.25, self.trajectory_scale)
+        nts = ts if getattr(self, "node_scale_with_track", True) else 1.0
+        xs = [p[0] for p in projected]
+        ys = [p[1] for p in projected]
+        pad = max(24.0 * ts * ss, self.position_size * ts * ss * 0.7)
+        if self.key_nodes:
+            fpx = max(9, int(round(self.node_font_size * nts * ss)))
+            font = load_font(fpx)
+            max_tw = 0
+            for name, *_ in self.key_nodes:
+                bb = font.getbbox(name)
+                max_tw = max(max_tw, bb[2] - bb[0])
+            pad = max(pad, max_tw + (self.node_radius + 18) * nts * ss,
+                      (self.node_font_size * 2 + 30) * nts * ss)
+        x0 = max(0, int(math.floor(min(xs) - pad)))
+        y0 = max(0, int(math.floor(min(ys) - pad)))
+        x1 = min(self.width, int(math.ceil(max(xs) + pad)))
+        y1 = min(self.height, int(math.ceil(max(ys) + pad)))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        return x0, y0, x1, y1
+
+    def _paint_track_skia(self, c, idx: int, projected, ss: int) -> None:
+        """用 Skia 抗锯齿路径绘制轨迹、起终点、关键节点与标签。"""
+        import skia
+        from dashboard_skia import (_c, _fill, _stroke, _text,
+                                    _text_w, _text_asc, _text_h)
+
+        ts = max(0.25, self.trajectory_scale)
+
+        def _line_paint(rgb, width):
+            p = _stroke(_c(rgb), max(1.0, float(width)),
+                        skia.Paint.kRound_Cap)
+            p.setStrokeJoin(skia.Paint.kRound_Join)
+            return p
+
+        w_purple = max(2.0, self.trajectory_width * ts * ss)
+        w_red = max(w_purple + 0.5, (self.trajectory_width + 1) * ts * ss)
+
+        # 1) 完整轨迹 — 未走
+        if len(projected) >= 2:
+            path = skia.Path()
+            path.moveTo(projected[0][0], projected[0][1])
+            for x, y in projected[1:]:
+                path.lineTo(x, y)
+            c.drawPath(path, _line_paint(self.unvisited_color + (200,),
+                                         w_purple))
+
+        # 1b) 已走部分 — 叠加
+        if idx > 0 and len(projected) >= 2:
+            end = min(len(projected), idx + 1)
+            if end >= 2:
+                path = skia.Path()
+                path.moveTo(projected[0][0], projected[0][1])
+                for x, y in projected[1:end]:
+                    path.lineTo(x, y)
+                c.drawPath(path, _line_paint(self.visited_color + (230,),
+                                             w_red))
+
+        # 2) 起点/终点标记
+        if len(projected) >= 2:
+            r = max(5.0, 14 * ts * ss)
+            outline = _stroke(_c((255, 255, 255, 220)), max(1.0, 2 * ss),
+                              skia.Paint.kRound_Cap)
+            for (gx, gy), color in [(projected[0], self.start_color),
+                                    (projected[-1], self.end_color)]:
+                c.drawCircle(gx, gy, r, _fill(_c(color + (255,))))
+                c.drawCircle(gx, gy, r, outline)
+
+        # 2b) 关键节点：圆点 + 胶囊底 + 白字
+        if self.key_nodes:
+            nts = ts if getattr(self, "node_scale_with_track", True) else 1.0
+            node_r = max(1.0, self.node_radius * nts * ss)
+            font_px = max(9.0, self.node_font_size * nts * ss)
+            node_fill = _fill(_c(self.node_color + (255,)))
+            node_outline = _stroke(_c((255, 255, 255, 220)),
+                                   max(1.0, 2 * ss),
+                                   skia.Paint.kRound_Cap)
+            text_a = _pct_alpha(self.node_text_alpha_pct)
+            text_a_export = int(round(text_a * 0.7))
+            for name, gx, gy, side in self.get_node_projected():
+                c.drawCircle(gx, gy, node_r, node_fill)
+                c.drawCircle(gx, gy, node_r, node_outline)
+                ty = gy - 22 * nts * ss
+                tb = _text_w(name, font_px)
+                pad_x = 6 * nts * ss
+                pad_y = 4 * nts * ss
+                if side == NODE_SIDE_LEFT:
+                    x1 = gx - (self.node_radius + 4) * nts * ss
+                    tx = x1 - tb - pad_x
+                else:
+                    tx = gx + (self.node_radius + 4) * nts * ss
+                asc = _text_asc(font_px)
+                desc = _text_h(font_px) - asc
+                x0, y0 = tx - pad_x, ty - pad_y
+                x1, y1 = tx + tb + pad_x, ty + asc + desc + pad_y
+                bar_h = max(1.0, y1 - y0)
+                c.drawRoundRect(skia.Rect.MakeLTRB(x0, y0, x1, y1),
+                                bar_h / 2.0, bar_h / 2.0,
+                                _fill(_c((0, 0, 0, int(round(115 * 0.6))))))
+                _text(c, name, tx, ty, font_px,
+                      _c((255, 255, 255, text_a_export)))
+
+    def _paint_position_marker(self, img: Image.Image, idx: int,
+                               projected, ss: int) -> None:
+        """当前位置标记（最后绘制=层级最高）。"""
+        if not (0 <= idx < len(projected)):
+            return
+        ts = max(0.25, self.trajectory_scale)
+        cx, cy = projected[idx]
+        donkey = None
+        if getattr(self, "position_style", "donkey") == "donkey":
+            donkey = _donkey_marker(
+                max(8, int(round(self.position_size * ts * ss))))
+        if donkey is not None:
+            img.paste(donkey, (int(round(cx)) - donkey.width // 2,
+                               int(round(cy)) - donkey.height // 2), donkey)
+        else:
+            d = ImageDraw.Draw(img)
+            for r, a in [(22 * ss, 60), (16 * ss, 120), (10 * ss, 180)]:
+                d.ellipse([cx - r, cy - r, cx + r, cy + r],
+                          fill=(255, 80, 80, a))
+            d.ellipse([cx - 6 * ss, cy - 6 * ss, cx + 6 * ss, cy + 6 * ss],
+                      fill=(255, 255, 255, 255))
+            d.ellipse([cx - 4 * ss, cy - 4 * ss, cx + 4 * ss, cy + 4 * ss],
+                      fill=(255, 60, 60, 255))
+
     def _draw_track_layer(self, img: Image.Image, d: ImageDraw.ImageDraw,
                           idx_f: float) -> None:
         """轨迹图层：未走/已走折线、起终点、关键节点、当前位置标记。
 
-        HUD 叠加层与完整视频共用同一套绘制，保证所见即所得。
+        HUD 叠加层与完整视频共用同一套绘制；轨迹/节点用 Skia 抗锯齿路径
+        绘制后整层合成，直线与文字不再有台阶锯齿。
         """
         idx = int(max(0.0, idx_f))
         projected = self.get_projected()
+        if not projected:
+            return
         ss = int(getattr(self, "_ss", 1) or 1)
 
-        # 线宽/标记随用户缩放同步（GUI 画笔随 item 缩放，视频需一致才是所见即所得）
-        # 轨迹粗细可由用户设置：紫 = trajectory_width，红 = +1px 强调
-        ts = max(0.25, self.trajectory_scale)
-        w_purple = max(2, int(round(self.trajectory_width * ts * ss)))
-        w_red = max(2, int(round((self.trajectory_width + 1) * ts * ss)))
+        box = self._track_aa_box(projected, ss)
+        if box is not None:
+            from dashboard_skia import _surface, _to_pil
 
-        # 1) 完整轨迹 — 未走（颜色由用户配置，默认紫）
-        if len(projected) >= 2:
-            pts_rounded = [(int(x), int(y)) for x, y in projected]
-            d.line(pts_rounded, fill=self.unvisited_color + (200,), width=w_purple)
-
-        # 1b) 已走部分 — 颜色由用户配置（默认红），叠加
-        if idx > 0 and len(projected) >= 2:
-            traveled = [(int(x), int(y)) for x, y in projected[:idx + 1]]
-            if len(traveled) >= 2:
-                d.line(traveled, fill=self.visited_color + (230,), width=w_red)
-
-        # 2) 起点/终点标记（大圆点，带白边；半径随缩放，颜色由用户配置）
-        if len(projected) >= 2:
-            r = max(5, int(round(14 * ts * ss)))
-            for (px, py), color in [(projected[0], self.start_color),
-                                     (projected[-1], self.end_color)]:
-                d.ellipse([px - r, py - r, px + r, py + r],
-                          outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
-                          fill=color + (255,))
-
-        # 2b) 关键节点（彩色圆点 + 半透明黑底条白字标签）
-        #     默认随轨迹缩放；关闭「节点随轨迹缩放」后改用固定倍率，
-        #     放大轨迹时圆点与字号保持原大小
-        if self.key_nodes:
-            nts = ts if getattr(self, "node_scale_with_track", True) else 1.0
-            node_r = max(1, int(round(self.node_radius * nts * ss)))
-            node_font = load_font(max(9, int(round(self.node_font_size * nts * ss))))
-            node_rgb = self.node_color + (255,)
-            text_a = _pct_alpha(self.node_text_alpha_pct)
-            for name, nx, ny, side in self.get_node_projected():
-                d.ellipse([nx - node_r, ny - node_r, nx + node_r, ny + node_r],
-                          outline=(255, 255, 255, 220), width=max(1, int(2 * ss)),
-                          fill=node_rgb)
-                # 标签：半透明黑底条(胶囊) + 白字，任何背景下高对比
-                # 方向按节点设置：靠右时文字从圆点右侧起排，靠左时整体贴到圆点左侧
-                ty = ny - 22 * nts * ss
-                tb = d.textbbox((0, 0), name, font=node_font)
-                pad_x, pad_y = 6 * nts * ss, 4 * nts * ss
-                if side == NODE_SIDE_LEFT:
-                    x1 = nx - (self.node_radius + 4) * nts * ss   # 标签右边缘让开圆点
-                    tx = x1 - (tb[2] - tb[0]) - pad_x
-                else:
-                    tx = nx + (self.node_radius + 4) * nts * ss
-                x0, y0 = tx + tb[0] - pad_x, ty + tb[1] - pad_y
-                x1, y1 = tx + tb[2] + pad_x, ty + tb[3] + pad_y
-                bar_h = y1 - y0
-                # 半透明黑底条 + 半透明白字：导出时让底下的轨迹能透出来
-                # （预览里 Qt 合成自然通透，PIL 里底条 115 仍偏厚，文字 255 完全盖住轨迹，
-                #   这里把底条降到 ~70、文字 alpha 再打 0.7 折，避免标签把轨迹整条遮断）
-                bar_a = int(round(115 * 0.6))
-                d.rounded_rectangle([x0, y0, x1, y1],
-                                    radius=bar_h / 2,   # 胶囊形
-                                    fill=(0, 0, 0, bar_a))
-                text_a_export = int(round(text_a * 0.7))
-                d.text((tx, ty), name, fill=(255, 255, 255, text_a_export),
-                       font=node_font)
-
-        # 2c) 当前位置标记（最后绘制 = 层级最高：盖住轨迹、关键节点标签与起终点，
-        #     运动到任何位置时实时位置始终可见；驴头恒正立，不随运动方向旋转）
-        if 0 <= idx < len(projected):
-            cx, cy = projected[idx]
-            donkey = None
-            if getattr(self, "position_style", "donkey") == "donkey":
-                donkey = _donkey_marker(
-                    max(8, int(round(self.position_size * ts * ss))))
-            if donkey is not None:
-                # paste 支持负坐标自动裁剪，轨迹贴到画布边缘也不会越界报错
-                img.paste(donkey, (int(round(cx)) - donkey.width // 2,
-                                   int(round(cy)) - donkey.height // 2), donkey)
-            else:
-                for r, a in [(22 * ss, 60), (16 * ss, 120), (10 * ss, 180)]:
-                    d.ellipse([cx - r, cy - r, cx + r, cy + r],
-                              fill=(255, 80, 80, a))
-                d.ellipse([cx - 6 * ss, cy - 6 * ss, cx + 6 * ss, cy + 6 * ss],
-                          fill=(255, 255, 255, 255))
-                d.ellipse([cx - 4 * ss, cy - 4 * ss, cx + 4 * ss, cy + 4 * ss],
-                          fill=(255, 60, 60, 255))
+            x0, y0, x1, y1 = box
+            surf = _surface(x1 - x0, y1 - y0)
+            c = surf.getCanvas()
+            c.translate(-x0, -y0)
+            self._paint_track_skia(c, idx, projected, ss)
+            img.alpha_composite(_to_pil(surf), (x0, y0))
+        self._paint_position_marker(img, idx, projected, ss)
 
     def _interp_elev(self, idx_f: float) -> float:
         """平滑后的海拔按浮点索引插值（避免逐帧重建海拔列表）。"""
@@ -2483,12 +2545,14 @@ class Renderer:
                          else self.unvisited_color)
             if len(line_pts) >= 2:
                 ld.line(line_pts, fill=(45, 45, 55, 255),
-                        width=w_p + max(2, int(round(2 * ss))))
-                ld.line(line_pts, fill=unvis_rgb + (255,), width=w_p)
+                        width=w_p + max(2, int(round(2 * ss))), joint="curve")
+                ld.line(line_pts, fill=unvis_rgb + (255,), width=w_p,
+                        joint="curve")
                 # 前视窗口模式全部是未走轨迹，无需再叠已走色
                 if ahead_m <= 0.0 and cut > i0:
                     ld.line(line_pts[:cut + 1 - i0],
-                            fill=self.visited_color + (255,), width=w_r)
+                            fill=self.visited_color + (255,), width=w_r,
+                            joint="curve")
             # 圆形容器：把图层 alpha 裁到圆内再用作 mask。
             # 不能直接把椭圆 L 遮罩当 paste 的 mask —— 那样 PIL 会用源像素整体
             # 覆盖目标，把圆内已贴好的地图底图一并盖成透明
