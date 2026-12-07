@@ -704,7 +704,8 @@ def _time_bar_key(r, ss: int):
             str(r.time_bar_node_style), round(float(r.time_bar_node_alpha), 1),
             round(float(r.time_bar_node_font_size), 1),
             round(float(r.time_bar_marker_size), 1),
-            marks, len(r.points), round(float(r.when_span_s), 3))
+            marks, len(r.points), round(float(r.when_span_s), 3),
+            r.time_bar_cut_signature())
 
 
 def time_bar_marker_head(r, ss: int) -> int:
@@ -873,7 +874,8 @@ def _time_bar_base(r, ss: int):
     elevs = [p[2] for p in r.points_smoothed]
     _lo, _hi, e_lo, e_hi = elev_profile_range(elevs)
     fracs = r._time_bar_fracs()
-    xs = [x0 + f * (x1 - x0) for f in fracs]
+    # 导入视频裁切后：横轴改用剪辑后时间轴（被剪掉的时间段压缩掉）
+    xs = [x0 + r._time_bar_cut_map(f) * (x1 - x0) for f in fracs]
     ys = [y1 - (e - e_lo) / (e_hi - e_lo) * (y1 - y0) for e in elevs]
     pts = _time_bar_curve_points(xs, ys, x1 - x0)
 
@@ -967,7 +969,7 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     x0, x1 = L["pad_x"], pw - L["pad_x"]
     y0, y1 = L["pad_top"], ph - L["pad_bottom"]
 
-    cur_frac = r._time_bar_frac_at(idx_f)
+    cur_frac = r._time_bar_cut_map(r._time_bar_frac_at(idx_f))
     cur_x = x0 + max(0.0, min(1.0, cur_frac)) * (x1 - x0)
     cur_y = _curve_y_at(pts, cur_x)
     # 已走涂色可向下延伸超出条体（配置为画布像素，按超采样倍率换算）

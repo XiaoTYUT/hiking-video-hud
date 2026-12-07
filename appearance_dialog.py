@@ -17,20 +17,27 @@ hud_editor.HudEditor）实现下面几个钩子即可：
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
-                             QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-                             QFrame, QGridLayout, QGroupBox, QHBoxLayout,
-                             QInputDialog, QLabel, QListWidget, QListWidgetItem,
-                             QPushButton, QScrollArea, QTabWidget, QVBoxLayout,
-                             QWidget)
+                             QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+                             QFormLayout, QFrame, QGridLayout, QGroupBox,
+                             QHBoxLayout, QInputDialog, QLabel, QListWidget,
+                             QListWidgetItem, QMessageBox, QPushButton,
+                             QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
 import hud_style as HS
 from renderer import (GAUGE_COLD_DEFAULT, GAUGE_WARM_DEFAULT,
                       RING_PROGRESS_DEFAULT, node_side, node_kind,
                       NODE_SIDE_LEFT, NODE_KIND_TIMEBAR,
+                      load_time_bar_cuts, format_duration,
                       normalize_time_bar_value)
+
+# 不属于通用外观控件、但随工程保存的属性（时间海拔条的视频裁切）
+_EXTRA_PROJECT_ATTRS = ("time_bar_cut_path", "time_bar_cut_segments",
+                        "time_bar_cut_total_s")
 
 # 以百分比显示的缩放项（Renderer 里存的是 0.1~6 的倍率）
 PERCENT_ATTRS = {"panel_scale", "trajectory_scale", "map_scale"}
@@ -280,6 +287,24 @@ class AppearanceDialog(QDialog):
                 self._add_combo(mf, attr, label, item[3])
         l_map.addWidget(mg)
 
+        # 时间海拔条：导入原始视频的裁切文件（按剪辑后时间轴绘制）
+        cut_box = QGroupBox("时间海拔条 · 视频裁切")
+        cut_lay = QVBoxLayout(cut_box)
+        row_cut = QHBoxLayout()
+        btn_cut_import = QPushButton("导入裁切文件…")
+        btn_cut_import.clicked.connect(self._import_time_bar_cuts)
+        btn_cut_clear = QPushButton("清除")
+        btn_cut_clear.clicked.connect(self._clear_time_bar_cuts)
+        row_cut.addWidget(btn_cut_import)
+        row_cut.addWidget(btn_cut_clear)
+        row_cut.addStretch(1)
+        cut_lay.addLayout(row_cut)
+        self.lbl_time_cut = QLabel("未导入裁切文件：时间海拔条按完整时间轴绘制。")
+        self.lbl_time_cut.setWordWrap(True)
+        self.lbl_time_cut.setStyleSheet("color:#8b96a6;font-size:11px")
+        cut_lay.addWidget(self.lbl_time_cut)
+        l_time.addWidget(cut_box)
+
         self._build_nodes_group(l_track)
 
         # 宿主专属项（完整仪表盘的「画布预览播放」等）
@@ -493,6 +518,58 @@ class AppearanceDialog(QDialog):
             chk.blockSignals(False)
         self._sync_enabled()
         self.refresh_key_nodes()
+        self._update_time_cut_label()
+
+    # ── 时间海拔条：视频裁切文件 ──
+    def _update_time_cut_label(self) -> None:
+        lbl = getattr(self, "lbl_time_cut", None)
+        if lbl is None:
+            return
+        r = self.host.get_renderer()
+        path = (getattr(r, "time_bar_cut_path", "")
+                or self._values.get("time_bar_cut_path") or "")
+        segs = (getattr(r, "time_bar_cut_segments", None)
+                or self._values.get("time_bar_cut_segments") or [])
+        if not path or not segs:
+            lbl.setText("未导入裁切文件：时间海拔条按完整时间轴绘制。")
+            return
+        kept = sum(max(0.0, float(e) - float(s)) for s, e in segs)
+        lbl.setText(
+            f"已导入：{Path(path).name}　保留 {len(segs)} 段，共 "
+            f"{format_duration(kept)}；其余时间段已剪掉，"
+            "关键节点吸附到剪接点。")
+
+    def _import_time_bar_cuts(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入视频裁切文件", "",
+            "裁切文件 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            info = load_time_bar_cuts(path)
+        except Exception as e:      # 文件缺失 / JSON 损坏 / 格式不符
+            QMessageBox.warning(self, "导入失败",
+                                f"无法解析裁切文件：\n{e}")
+            return
+        kept = info["kept"]
+        r = self.host.get_renderer()
+        if r is not None:
+            r.set_time_bar_cuts(path, kept, info["total_s"])
+        self._values["time_bar_cut_path"] = path
+        self._values["time_bar_cut_segments"] = [list(s) for s in kept]
+        self._values["time_bar_cut_total_s"] = float(info["total_s"])
+        self._update_time_cut_label()
+        self.host.on_appearance_change("time_bar_cut")
+
+    def _clear_time_bar_cuts(self) -> None:
+        r = self.host.get_renderer()
+        if r is not None:
+            r.clear_time_bar_cuts()
+        self._values.pop("time_bar_cut_path", None)
+        self._values.pop("time_bar_cut_segments", None)
+        self._values.pop("time_bar_cut_total_s", None)
+        self._update_time_cut_label()
+        self.host.on_appearance_change("time_bar_cut")
 
     def refresh_key_nodes(self) -> None:
         """刷新关键节点列表（工程载入 / 节点编辑器关闭后调用）。"""
@@ -515,7 +592,8 @@ class AppearanceDialog(QDialog):
         """把工程里的外观字段套进来（Renderer 尚未创建时也能生效）。"""
         for key, val in data.items():
             attr = HS.STYLE_ALIASES.get(key, key)
-            if attr in self._controls or attr == "panel_fields":
+            if (attr in self._controls or attr == "panel_fields"
+                    or attr in _EXTRA_PROJECT_ATTRS):
                 self._values[attr] = normalize_time_bar_value(attr, val)
         for attr in self._controls:
             self._refresh_control(attr)
@@ -529,6 +607,7 @@ class AppearanceDialog(QDialog):
         r = self.host.get_renderer()
         if r is not None:
             self.apply_values_to(r)
+        self._update_time_cut_label()
 
     def apply_values_to(self, r) -> None:
         """把窗口当前值整份写到指定 Renderer（新建/切换 KML 时用）。"""

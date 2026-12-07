@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 import math
 import os
 import random
@@ -863,6 +864,96 @@ def time_elev_bar_layout(w: float, h: float) -> dict:
     }
 
 
+# ─────────────────── 时间海拔条：视频裁切文件 ───────────────────
+
+def _parse_cut_timecode(val, fps: float) -> float | None:
+    """裁切时间 → 秒。
+
+    支持「分:秒:帧」（本项目导出格式，按 fps 换算帧）、
+    「时:分:秒:帧」、「时:分:秒」和纯秒数。
+    """
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        return None
+    fps = float(fps) if fps and fps > 0 else 60.0
+    if len(nums) == 4:
+        h, m, s, fr = nums
+        return h * 3600.0 + m * 60.0 + s + fr / fps
+    if len(nums) == 3:
+        m, s, fr = nums
+        return m * 60.0 + s + fr / fps
+    if len(nums) == 2:
+        m, s = nums
+        return m * 60.0 + s
+    return nums[0] if nums else None
+
+
+def load_time_bar_cuts(path) -> dict:
+    """读取视频裁切 JSON → 保留片段。
+
+    返回 {"fps": 帧率, "total_s": 源视频总时长秒, "kept": [(起, 止), ...]}；
+    优先用 used_segments，没有时用 cut_segments 在 [0, total] 上取补集。
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("裁切文件不是合法的 JSON 对象")
+    src = data.get("source_video") or {}
+    fps = float(src.get("fps") or 60.0)
+    total = float(src.get("total_duration_sec") or 0.0)
+
+    def _pairs(items, a_key, b_key):
+        out = []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            s = _parse_cut_timecode(it.get(a_key), fps)
+            e = _parse_cut_timecode(it.get(b_key), fps)
+            if s is None or e is None or e <= s:
+                continue
+            out.append((float(s), float(e)))
+        return out
+
+    used = _pairs(data.get("used_segments"), "source_start", "source_end")
+    cuts = _pairs(data.get("cut_segments"), "cut_start", "cut_end")
+    if total <= 0:
+        total = max([e for _, e in used + cuts] or [0.0])
+    if total <= 0:
+        raise ValueError("裁切文件缺少有效时长信息")
+
+    kept = used
+    if not kept:
+        # cut_segments 的补集 = 保留片段
+        kept = []
+        cursor = 0.0
+        for s, e in sorted(cuts):
+            s, e = max(0.0, s), min(total, e)
+            if s > cursor:
+                kept.append((cursor, s))
+            cursor = max(cursor, e)
+        if cursor < total:
+            kept.append((cursor, total))
+    # 排序 + 合并重叠
+    kept = sorted((max(0.0, s), min(total, e)) for s, e in kept if e > s)
+    merged = []
+    for s, e in kept:
+        if merged and s <= merged[-1][1] + 1e-6:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    if not merged:
+        raise ValueError("裁切文件里没有可用的保留片段")
+    return {"fps": fps, "total_s": total, "kept": merged}
+
+
 # ─────────────────────── 坐标投影 ───────────────────────
 
 def compute_projection(points: List[Point], width: int, height: int,
@@ -1250,6 +1341,11 @@ class Renderer:
         self._time_bar_fracs_cache = None    # 点索引 → 播放时间比例
         self._time_bar_marks_cache = None    # 关键点在海报条上的位置
         self._time_bar_cache = None          # 静态底图缓存
+        # 视频裁切文件：导入后时间海拔条按「剪辑后时间轴」绘制
+        self.time_bar_cut_path: str = ""
+        self.time_bar_cut_segments: List[Tuple[float, float]] = []  # 保留片段（源视频秒）
+        self.time_bar_cut_total_s: float = 0.0                      # 源视频总时长（秒）
+        self._tb_cut_ctx = None
 
         # 心率卡：样式 pulse=心跳声呐 / ecg=心电波形；心率由速度 + 坡度模型推导
         self.show_heart_card: bool = True
@@ -2184,6 +2280,68 @@ class Renderer:
             return fracs[-1]
         return fracs[i] + (fracs[i + 1] - fracs[i]) * f
 
+    # ── 时间海拔条：导入视频裁切（剪辑后时间轴）──
+
+    def time_bar_cut_signature(self):
+        """裁切配置签名（用于缓存失效判断）。"""
+        segs = tuple((round(float(s), 3), round(float(e), 3))
+                     for s, e in (getattr(self, "time_bar_cut_segments", None)
+                                  or []))
+        return (segs, round(float(getattr(self, "time_bar_cut_total_s", 0.0)
+                                  or 0.0), 3))
+
+    def _time_bar_cut_ctx(self):
+        sig = self.time_bar_cut_signature()
+        cached = getattr(self, "_tb_cut_ctx", None)
+        if isinstance(cached, tuple) and cached[0] == sig:
+            return cached[1]
+        total = sig[1]
+        segs = [(float(s), float(e)) for s, e in sig[0] if e > s]
+        kept = sum(e - s for s, e in segs)
+        ctx = (segs, kept, total) if (segs and kept > 0 and total > 0) else None
+        self._tb_cut_ctx = (sig, ctx)
+        return ctx
+
+    def _time_bar_cut_map(self, frac: float) -> float:
+        """播放时间比例 → 剪辑后时间轴比例（被剪掉的时间段整体压缩掉）。"""
+        try:
+            frac = max(0.0, min(1.0, float(frac)))
+        except (TypeError, ValueError):
+            return 0.0
+        ctx = self._time_bar_cut_ctx()
+        if ctx is None:
+            return frac
+        segs, kept, total = ctx
+        p = frac * total
+        elapsed = 0.0
+        for s, e in segs:
+            if p >= e:
+                elapsed += e - s
+            elif p > s:
+                elapsed += p - s
+                break
+            else:
+                break
+        return max(0.0, min(1.0, elapsed / kept))
+
+    def clear_time_bar_cuts(self) -> None:
+        """清除导入的裁切文件：时间海拔条恢复完整时间轴。"""
+        self.time_bar_cut_path = ""
+        self.time_bar_cut_segments = []
+        self.time_bar_cut_total_s = 0.0
+        self._tb_cut_ctx = None
+        self._time_bar_cache = None
+        self._time_bar_marks_cache = None
+
+    def set_time_bar_cuts(self, path, kept, total_s) -> None:
+        """应用导入的裁切文件（kept = 源视频保留片段秒区间）。"""
+        self.time_bar_cut_path = str(path or "")
+        self.time_bar_cut_segments = [(float(s), float(e)) for s, e in kept]
+        self.time_bar_cut_total_s = float(total_s or 0.0)
+        self._tb_cut_ctx = None
+        self._time_bar_cache = None
+        self._time_bar_marks_cache = None
+
     def _node_bar_marks(self) -> list:
         """关键节点在时间海拔条上的位置 [(名称, 时间比例, 海拔), ...]。
 
@@ -2199,7 +2357,8 @@ class Renderer:
                n, self.width, self.height,
                tuple(float(c) for c in seg[0]) if seg else (),
                tuple(float(d) for d in seg[1]) if seg else (),
-               tuple(self.subrange) if self.subrange else None)
+               tuple(self.subrange) if self.subrange else None,
+               self.time_bar_cut_signature())
         cache = getattr(self, "_time_bar_marks_cache", None)
         if isinstance(cache, tuple) and cache[0] == key:
             return cache[1]
@@ -2219,7 +2378,8 @@ class Renderer:
                     best_d, best_i = d, i
                     if d < 1e-6:
                         break
-            out.append((str(name), fracs[best_i],
+            # 落在被剪掉区间里的节点会吸附到剪接点（压缩后时间轴上的同一位置）
+            out.append((str(name), self._time_bar_cut_map(fracs[best_i]),
                         float(self.points_smoothed[best_i][2])))
         self._time_bar_marks_cache = (key, out)
         return out
