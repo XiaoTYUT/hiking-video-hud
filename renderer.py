@@ -1133,9 +1133,6 @@ class Renderer:
         self.end_color: Tuple[int, int, int] = (240, 80, 80)          # 终点颜色（默认红）
         self.unvisited_color: Tuple[int, int, int] = (180, 100, 255)  # 未走轨迹颜色（默认紫）
         self.visited_color: Tuple[int, int, int] = (255, 70, 70)      # 已走轨迹颜色（默认红）
-        # 轨迹向下不透明涂色：以轨迹为顶边，同色垂直向下延伸固定高度
-        self.traj_down_fill: bool = False
-        self.traj_down_fill_h: float = 160.0    # 向下涂色高度（px，随轨迹缩放）
 
         # 数据面板显示项（GUI 可勾选开关；空 = 不画面板）
         self.panel_fields: List[str] = ["当前海拔", "当前坡度", "累计爬升",
@@ -1773,12 +1770,7 @@ class Renderer:
         x0 = max(0, int(math.floor(min(xs) - pad)))
         y0 = max(0, int(math.floor(min(ys) - pad)))
         x1 = min(self.width, int(math.ceil(max(xs) + pad)))
-        extra_bottom = 0.0
-        if getattr(self, "traj_down_fill", False):
-            extra_bottom = (max(0.0, float(self.traj_down_fill_h))
-                            * ts * ss)
-        y1 = min(self.height,
-                 int(math.ceil(max(ys) + pad + extra_bottom)))
+        y1 = min(self.height, int(math.ceil(max(ys) + pad)))
         if x1 - x0 < 2 or y1 - y0 < 2:
             return None
         return x0, y0, x1, y1
@@ -1799,29 +1791,6 @@ class Renderer:
 
         w_purple = max(2.0, self.trajectory_width * ts * ss)
         w_red = max(w_purple + 0.5, (self.trajectory_width + 1) * ts * ss)
-
-        # 0) 轨迹向下不透明涂色：以轨迹为顶边，同色垂直延伸到固定高度
-        fill_h = (max(0.0, float(getattr(self, "traj_down_fill_h", 0.0)))
-                  * ts * ss)
-        if (getattr(self, "traj_down_fill", False) and fill_h > 0
-                and len(projected) >= 2):
-            def _down_poly(pts):
-                p = skia.Path()
-                p.moveTo(pts[0][0], pts[0][1])
-                for x, y in pts[1:]:
-                    p.lineTo(x, y)
-                for x, y in reversed(pts):
-                    p.lineTo(x, y + fill_h)
-                p.close()
-                return p
-
-            c.drawPath(_down_poly(projected),
-                       _fill(_c(self.unvisited_color + (255,))))
-            if idx > 0:
-                end = min(len(projected), idx + 1)
-                if end >= 2:
-                    c.drawPath(_down_poly(projected[:end]),
-                               _fill(_c(self.visited_color + (255,))))
 
         # 1) 完整轨迹 — 未走
         if len(projected) >= 2:

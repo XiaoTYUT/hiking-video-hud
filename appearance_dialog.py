@@ -128,7 +128,6 @@ DEFAULTS = {
     "node_text_alpha_pct": 100, "node_scale_with_track": True,
     "position_style": "donkey", "position_size": 48,
     "unvisited_color": (180, 100, 255), "visited_color": (255, 70, 70),
-    "traj_down_fill": False, "traj_down_fill_h": 160.0,
     "start_color": (100, 240, 120), "end_color": (240, 80, 80),
     "node_color": (255, 200, 60),
     "show_slope_gauge": True, "gauge_style": "arc",

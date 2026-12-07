@@ -45,8 +45,6 @@ STYLE_GROUPS = [
         ("position_size", "驴头大小", "num", 16, 800, 2, 0),
         ("unvisited_color", "未走颜色", "color"),
         ("visited_color", "已走颜色", "color"),
-        ("traj_down_fill", "轨迹向下不透明涂色", "bool"),
-        ("traj_down_fill_h", "向下涂色高度(px)", "num", 20, 800, 5, 0),
         ("start_color", "起点颜色", "color"),
         ("end_color", "终点颜色", "color"),
         ("node_color", "节点颜色", "color"),

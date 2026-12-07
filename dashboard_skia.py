@@ -979,7 +979,7 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     walked = [(px, py) for px, py in pts if px < cur_x]
     walked.append((cur_x, cur_y))
     if len(walked) >= 2:
-        # 已走面积（暖黄，裁剪到当前位置左侧）
+        # 已走面积（走到哪里，下方全部填成不透明颜色）
         if r.time_bar_area:
             c.save()
             c.clipRect(skia.Rect.MakeLTRB(x0, y0 - k, cur_x, y1 + 1))
@@ -987,15 +987,7 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
             wa.lineTo(cur_x, y1)
             wa.lineTo(x0, y1)
             wa.close()
-            a_alpha = min(255, int(round(
-                _pct_alpha(r.time_bar_area_alpha) * 1.6)))
-            shader = skia.GradientShader.MakeLinear(
-                [skia.Point(0.0, y0), skia.Point(0.0, y1)],
-                [_c(tuple(r.time_bar_walk_color), a_alpha),
-                 _c(tuple(r.time_bar_walk_color), 0)], [0.0, 1.0])
-            wp = _fill(skia.ColorSetARGB(255, 255, 255, 255))
-            wp.setShader(shader)
-            c.drawPath(wa, wp)
+            c.drawPath(wa, _fill(_c(tuple(r.time_bar_walk_color), 255)))
             c.restore()
 
         # 已走曲线
