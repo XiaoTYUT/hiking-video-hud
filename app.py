@@ -64,6 +64,7 @@ _PROJECT_FIELDS = (
     "kml_path", "canvas", "line_width", "node_font_size", "node_radius",
     "position_style", "position_size", "node_color",
     "unvisited_color", "visited_color", "start_color", "end_color",
+    "traj_down_fill", "traj_down_fill_h",
     "duration", "fps", "seg_fps", "seg_traj_style", "panel_fields", "key_nodes",
     "segments",
     "trajectory", "panel", "map",
@@ -330,14 +331,60 @@ class DraggablePathItem(QGraphicsPathItem):
     def __init__(self, path: QPainterPath, renderer: Renderer):
         super().__init__(path)
         self.renderer = renderer
+        self._fill_path = None
+        self._fill_key = None
         self._apply_pen()  # 未走轨迹色，粗细由 renderer.trajectory_width 决定
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
         self.setAcceptHoverEvents(True)
         # 固定缩放锚点 = 路径包围盒中心（与 renderer 模型一致，保证视频输出同所见）
-        self._anchor = self.boundingRect().center()
+        # 注意用未叠加向下色带的原始包围盒，否则开启涂色会改变缩放锚点
+        self._anchor = QGraphicsPathItem.boundingRect(self).center()
         self.setTransformOriginPoint(self._anchor)
+
+    def boundingRect(self):
+        r = super().boundingRect()
+        if getattr(self.renderer, "traj_down_fill", False):
+            h = max(0.0, float(self.renderer.traj_down_fill_h))
+            r = r.adjusted(0, 0, 0, h)
+        return r
+
+    def _build_down_fill(self, h: float) -> QPainterPath:
+        """轨迹向下不透明色带：顶边跟随轨迹，底边整体下移 h。"""
+        src = self.path()
+        pts = [(src.elementAt(i).x, src.elementAt(i).y)
+               for i in range(src.elementCount())]
+        p = QPainterPath()
+        if len(pts) < 2:
+            return p
+        p.moveTo(pts[0][0], pts[0][1])
+        for x, y in pts[1:]:
+            p.lineTo(x, y)
+        for x, y in reversed(pts):
+            p.lineTo(x, y + h)
+        p.closeSubpath()
+        return p
+
+    def refresh_fill(self):
+        """涂色开关/高度变化后：重算缓存并刷新包围盒。"""
+        self._fill_path = None
+        self._fill_key = None
+        self.prepareGeometryChange()
+        self.update()
+
+    def paint(self, painter, option, widget=None):
+        if getattr(self.renderer, "traj_down_fill", False):
+            h = max(0.0, float(self.renderer.traj_down_fill_h))
+            if h > 0:
+                if self._fill_path is None or self._fill_key != h:
+                    self._fill_path = self._build_down_fill(h)
+                    self._fill_key = h
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(
+                    QColor(*self.renderer.unvisited_color, 255)))
+                painter.drawPath(self._fill_path)
+        super().paint(painter, option, widget)
 
     def wheelEvent(self, event):
         # QGraphicsSceneWheelEvent（场景事件）用 delta()，
@@ -4377,6 +4424,7 @@ class MainWindow(QMainWindow):
             return
         if self.trajectory_item is not None:
             self.trajectory_item._apply_pen()
+            self.trajectory_item.refresh_fill()
             self.trajectory_item._sync()
         if self.panel_item is not None:
             self.panel_item._sync()
@@ -5040,6 +5088,10 @@ class MainWindow(QMainWindow):
                                 if self.renderer else [180, 100, 255]),
             "visited_color": (list(self.renderer.visited_color)
                               if self.renderer else [255, 70, 70]),
+            "traj_down_fill": (self.renderer.traj_down_fill
+                               if self.renderer else False),
+            "traj_down_fill_h": (self.renderer.traj_down_fill_h
+                                 if self.renderer else 160.0),
             "start_color": (list(self.renderer.start_color)
                             if self.renderer else [100, 240, 120]),
             "end_color": (list(self.renderer.end_color)
