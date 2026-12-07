@@ -1061,6 +1061,7 @@ class TimeElevBarItem(_InnerContentMixin, QGraphicsRectItem):
         self.setAcceptHoverEvents(True)
         self._pix_item = QGraphicsPixmapItem(self)
         self._pix_item.setAcceptedMouseButtons(Qt.NoButton)
+        self.setToolTip("拖动定位；滚轮缩放条体；Ctrl+滚轮调整走路驴大小")
         self.refresh_preview()
 
     def _preview_ss(self) -> int:
@@ -1120,6 +1121,18 @@ class TimeElevBarItem(_InnerContentMixin, QGraphicsRectItem):
         self.refresh_preview()
         if self.scene() is not None:
             self.scene().update()
+
+    def wheelEvent(self, event):
+        # Ctrl+滚轮：只调走路驴（GIF）大小，条体尺寸不变
+        if event.modifiers() & Qt.ControlModifier:
+            factor = 1.1 if _wheel_dy(event) > 0 else 1 / 1.1
+            size = float(self.renderer.time_bar_marker_size) * factor
+            self.renderer.time_bar_marker_size = max(10.0, min(400.0, size))
+            self.refresh_preview()
+            _notify_main_dirty(self)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def _wheel_outer(self, event):
         r = self.renderer
