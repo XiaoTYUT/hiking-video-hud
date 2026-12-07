@@ -31,7 +31,7 @@ from PyQt5.QtWidgets import (
     QProgressBar, QDockWidget, QStatusBar, QFrame, QSizePolicy,
     QCheckBox, QGridLayout, QColorDialog, QDialog, QDialogButtonBox,
     QTableWidget, QTableWidgetItem, QHeaderView, QMenu, QToolButton,
-    QComboBox, QGraphicsPixmapItem,
+    QComboBox, QGraphicsPixmapItem, QGraphicsLineItem,
     QInputDialog, QScrollArea, QTabWidget, QShortcut,
 )
 
@@ -2929,10 +2929,15 @@ class MainWindow(QMainWindow):
         """根据全局 settings 的 recent_projects 重建最近工程下拉菜单。"""
         self._recent_menu.clear()
         recents = self.settings.get("recent_projects") or []
-        if not recents:
+        # 过滤已被移动/删除的工程，避免菜单里点了没反应
+        alive = [p for p in recents if Path(p).exists()]
+        if len(alive) != len(recents):
+            self.settings["recent_projects"] = alive
+            save_global_settings(self.settings)
+        if not alive:
             self._recent_menu.addAction("（无最近工程）").setEnabled(False)
             return
-        for p in recents[:10]:
+        for p in alive[:10]:
             fp = Path(p)
             act = self._recent_menu.addAction(fp.name)
             act.setToolTip(p)
