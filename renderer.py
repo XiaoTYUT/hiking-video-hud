@@ -981,6 +981,87 @@ def _donkey_marker(height: int):
     return got
 
 
+# ── 时间海拔条「走路驴」GIF 素材 ──
+CLIMBER_GIF_PATH = Path(__file__).with_name("donkey_hiker_16-57.gif")
+_climber_gif_cache: dict = {}
+_climber_scale_cache: dict = {}
+
+
+def _load_climber_gif():
+    """加载走路驴 GIF：逐帧去底色杂点、统一裁剪并缩到规范高度，返回帧与时长。"""
+    if _climber_gif_cache.get("frames"):
+        return _climber_gif_cache
+    if not CLIMBER_GIF_PATH.exists():
+        return None
+    try:
+        im = Image.open(CLIMBER_GIF_PATH)
+    except OSError:
+        return None
+    raw, durs = [], []
+    for i in range(getattr(im, "n_frames", 1)):
+        im.seek(i)
+        frame = im.convert("RGBA")
+        # GIF 底部残留的洋红地面阴影没有抠净：只清理画面下方 15% 的洋红像素
+        arr = np.array(frame)
+        cut = int(arr.shape[0] * 0.85)
+        r_ch = arr[..., 0].astype(np.int16)
+        g_ch = arr[..., 1].astype(np.int16)
+        b_ch = arr[..., 2].astype(np.int16)
+        mask = ((arr[..., 3] > 40) & (r_ch > 120) & (b_ch > 60) & (g_ch < 60)
+                & ((r_ch - g_ch) > 80) & ((b_ch - g_ch) > 40))
+        mask[:cut] = False
+        arr[mask] = 0
+        raw.append(Image.fromarray(arr, "RGBA"))
+        durs.append(max(20, int(im.info.get("duration", 100) or 100)))
+    if not raw:
+        return None
+    # 所有帧裁到同一个联合包围盒，保证动画过程中脚底锚点不跳
+    bbox = None
+    for frame in raw:
+        bb = frame.getchannel("A").getbbox()
+        if bb:
+            bbox = bb if bbox is None else (
+                min(bbox[0], bb[0]), min(bbox[1], bb[1]),
+                max(bbox[2], bb[2]), max(bbox[3], bb[3]))
+    if bbox:
+        raw = [frame.crop(bbox) for frame in raw]
+    # 规范高度 256，渲染时再按实际标记大小缩放（多进程各进程约几 MB）
+    target_h = 256
+    scale = target_h / max(1, raw[0].height)
+    target_w = max(1, int(round(raw[0].width * scale)))
+    frames = [frame.resize((target_w, target_h), Image.LANCZOS)
+              for frame in raw]
+    _climber_gif_cache.update({"frames": frames, "durs": durs,
+                               "total_ms": sum(durs)})
+    return _climber_gif_cache
+
+
+def _climber_marker(height: int, t_seconds: float):
+    """按时间取 GIF 当前帧（缩放到目标高度）。素材缺失时返回 None。"""
+    data = _load_climber_gif()
+    if not data or height <= 0:
+        return None
+    key = int(height)
+    frames = _climber_scale_cache.get(key)
+    if frames is None:
+        base = data["frames"]
+        w = max(1, int(round(base[0].width * height / base[0].height)))
+        frames = [frame.resize((w, int(height)), Image.LANCZOS)
+                  for frame in base]
+        if len(_climber_scale_cache) > 8:
+            _climber_scale_cache.clear()
+        _climber_scale_cache[key] = frames
+    total = max(1, data["total_ms"])
+    t_ms = (float(t_seconds) * 1000.0) % total
+    acc, idx = 0, 0
+    for i, dur in enumerate(data["durs"]):
+        acc += dur
+        idx = i
+        if t_ms < acc:
+            break
+    return frames[idx]
+
+
 # ─────────────────────── Renderer ───────────────────────
 
 # 关键节点标签方向：每个节点可单独指定标签画在圆点左侧还是右侧。
@@ -2062,12 +2143,17 @@ class Renderer:
         """绘制时间海拔条：整条海拔剖面（横轴=播放时间）+ 已走进度 + 关键点竖线。"""
         if len(self.points) < 2:
             return
-        from dashboard_skia import render_time_elev_bar_rgba
+        from dashboard_skia import (render_time_elev_bar_rgba,
+                                    time_bar_marker_head)
 
         ss = int(getattr(self, "_ss", 1) or 1)
         layer = render_time_elev_bar_rgba(self, idx_f, ss)
         if layer is not None:
-            self._blit_clipped(img, layer, self.time_elev_bar_pos, ss)
+            head = time_bar_marker_head(self, ss)
+            self._blit_clipped(
+                img, layer,
+                (self.time_elev_bar_pos[0],
+                 self.time_elev_bar_pos[1] - head / float(ss)), ss)
 
     # ── 模拟心电卡 ──
 

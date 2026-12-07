@@ -1035,36 +1035,34 @@ class TimeElevBarItem(_InnerContentMixin, QGraphicsRectItem):
         return False
 
     def refresh_preview(self):
-        """用视频同一套 _draw_time_elev_bar 渲染当前预览索引的一帧。"""
+        """用视频同一套时间海拔条渲染当前预览索引的一帧（含走路驴透明留白）。"""
         base = self.renderer
         if base is None or self.scene() is None or len(base.points) < 2:
             return
+        from dashboard_skia import (render_time_elev_bar_rgba,
+                                    time_bar_marker_head)
         ss = self._preview_ss()
-        w = max(40.0, float(base.time_elev_bar_w))
-        h = max(24.0, float(base.time_elev_bar_h))
-        pad = ss
-        img = Image.new(
-            "RGBA",
-            (int(round(w * ss)) + 2 * pad, int(round(h * ss)) + 2 * pad),
-            (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
         r = copy.copy(base)
         r._ss = ss
-        r.time_elev_bar_pos = (1.0, 1.0)
         r._time_bar_cache = self._base_cache
         r._time_bar_marks_cache = self._marks_cache
-        r._draw_time_elev_bar(img, d, base.preview_index())
+        layer = render_time_elev_bar_rgba(r, base.preview_index(), ss)
         self._base_cache = r._time_bar_cache
         self._marks_cache = r._time_bar_marks_cache
+        if layer is None:
+            return
+        head = time_bar_marker_head(r, ss)
         buf = BytesIO()
-        img.save(buf, format="PNG")
+        layer.save(buf, format="PNG")
         pix = QPixmap()
         pix.loadFromData(buf.getvalue(), "PNG")
         if pix.isNull():
             return
         pix.setDevicePixelRatio(float(ss))
         self._pix_item.setPixmap(pix)
-        self._pix_item.setPos(-1.0, -1.0)
+        # 图层顶部是驴的留白：整体上移，让条体仍与 item 矩形对齐
+        self._pix_item.setPos(0.0, -head / float(ss))
+        self._pix_item.update()
         self.update()
 
     def sync_layout(self):
@@ -4804,10 +4802,15 @@ class MainWindow(QMainWindow):
                        r.elev_profile_w, r.elev_profile_h)
             if box:
                 parts.append(("dashboard_05_海拔图", box, "elev"))
-        # 时间海拔条
+        # 时间海拔条（含走路驴向上/向两侧的余量）
         if r.show_time_elev_bar:
-            box = clip(r.time_elev_bar_pos[0], r.time_elev_bar_pos[1],
-                       r.time_elev_bar_w, r.time_elev_bar_h)
+            mh = max(8.0, float(r.time_bar_marker_size))
+            pad_x = mh
+            top = mh * 1.1 + 8.0
+            box = clip(r.time_elev_bar_pos[0] - pad_x,
+                       r.time_elev_bar_pos[1] - top,
+                       r.time_elev_bar_w + 2.0 * pad_x,
+                       r.time_elev_bar_h + top)
             if box:
                 parts.append(("dashboard_08_时间海拔条", box, "timebar"))
         # 进度环

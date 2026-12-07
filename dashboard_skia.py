@@ -29,7 +29,7 @@ from renderer import (
     HR_ZONE_COLORS, HR_ZONE_NAMES, HR_WAVE_WINDOW_S,
     ecg_wave, hr_zone_index, hr_ramp_color,
     format_pace, format_duration,
-    _fit_font_size, _pct_alpha, _donkey_marker,
+    _fit_font_size, _pct_alpha, _donkey_marker, _climber_marker,
 )
 from gauge_skia import _font, _fill, _stroke, _text_bitmap, _fit_px
 
@@ -703,7 +703,16 @@ def _time_bar_key(r, ss: int):
             round(float(r.time_bar_line_w), 2),
             str(r.time_bar_node_style), round(float(r.time_bar_node_alpha), 1),
             round(float(r.time_bar_node_font_size), 1),
+            round(float(r.time_bar_marker_size), 1),
             marks, len(r.points), round(float(r.when_span_s), 3))
+
+
+def time_bar_marker_head(r, ss: int) -> int:
+    """时间海拔条顶部为走路驴预留的空白高度（设备像素）。"""
+    pw = max(1, int(round(r.time_elev_bar_w * ss)))
+    ph = max(1, int(round(r.time_elev_bar_h * ss)))
+    L = time_elev_bar_layout(pw, ph)
+    return max(0, int(round((float(r.time_bar_marker_size) + 6.0) * L["k"])))
 
 
 def _time_bar_curve_points(xs, ys, plot_w: float):
@@ -804,6 +813,25 @@ def _curve_y_at(pts, x: float) -> float:
     return ya + (yb - ya) * (x - xa) / (xb - xa)
 
 
+def _rotate_climber(img, angle_deg: float):
+    """绕「底边中点」旋转贴图，返回 (旋转后图, 锚点x, 锚点y)。"""
+    ax = img.width // 2
+    ay = img.height - 1
+    if abs(angle_deg) < 0.05:
+        return img, float(ax), float(ay)
+    probe = Image.new("L", img.size, 0)
+    probe.putpixel((ax, ay), 255)
+    pr = probe.rotate(angle_deg, resample=Image.NEAREST, expand=True)
+    bb = pr.getbbox()
+    if bb:
+        nx = (bb[0] + bb[2]) / 2.0
+        ny = (bb[1] + bb[3]) / 2.0
+    else:
+        nx, ny = pr.width / 2.0, pr.height / 2.0
+    rot = img.rotate(angle_deg, resample=Image.BICUBIC, expand=True)
+    return rot, nx, ny
+
+
 def _time_bar_base(r, ss: int):
     """时间海拔条静态底图（底条 + 整条剖面 + 关键点竖线/名称）。"""
     key = _time_bar_key(r, ss)
@@ -811,18 +839,20 @@ def _time_bar_base(r, ss: int):
     if isinstance(cache, dict):
         ent = cache.get(ss)
         if ent is not None and ent[0] == key:
-            return ent[1], ent[2], ent[3]
+            return ent[1], ent[2], ent[3], ent[4]
 
     pw = max(1, int(round(r.time_elev_bar_w * ss)))
     ph = max(1, int(round(r.time_elev_bar_h * ss)))
     L = time_elev_bar_layout(pw, ph)
     k = L["k"]
+    head = time_bar_marker_head(r, ss)
     x0, x1 = L["pad_x"], pw - L["pad_x"]
     y0, y1 = L["pad_top"], ph - L["pad_bottom"]
     stroke = max(1.0, float(round(ss)))
 
-    surf = _surface(pw, ph)
+    surf = _surface(pw, ph + head)
     c = surf.getCanvas()
+    c.translate(0, head)
     style = str(getattr(r, "time_elev_bar_style", "strip"))
 
     if style == "strip":
@@ -919,10 +949,10 @@ def _time_bar_base(r, ss: int):
     img = surf.makeImageSnapshot()
     if not isinstance(cache, dict):
         r._time_bar_cache = cache = {}
-    cache[ss] = (key, img, pts, L)
+    cache[ss] = (key, img, pts, L, head)
     while len(cache) > 4:
         cache.pop(next(iter(cache)))
-    return img, pts, L
+    return img, pts, L, head
 
 
 def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
@@ -931,8 +961,8 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     if n < 2:
         return None
     ss = max(1, int(round(scale)))
-    base, pts, L = _time_bar_base(r, ss)
-    pw, ph = base.width(), base.height()
+    base, pts, L, head = _time_bar_base(r, ss)
+    pw, ph = base.width(), base.height() - head
     k = L["k"]
     x0, x1 = L["pad_x"], pw - L["pad_x"]
     y0, y1 = L["pad_top"], ph - L["pad_bottom"]
@@ -941,9 +971,10 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     cur_x = x0 + max(0.0, min(1.0, cur_frac)) * (x1 - x0)
     cur_y = _curve_y_at(pts, cur_x)
 
-    surf = _surface(pw, ph)
+    surf = _surface(pw, ph + head)
     c = surf.getCanvas()
     _src_image(c, base)
+    c.translate(0, head)
 
     walked = [(px, py) for px, py in pts if px < cur_x]
     walked.append((cur_x, cur_y))
@@ -975,11 +1006,36 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
 
     img = _to_pil(surf)
 
-    # 当前位置标记：GIF 到位前先用驴头，脚底踩在曲线上
-    mk = _donkey_marker(int(round(float(r.time_bar_marker_size) * k)))
+    # 当前位置：走路驴 GIF，脚底踩在曲线上，并随曲线切线倾斜
+    marker_h = int(round(float(r.time_bar_marker_size) * k))
+    n_cum = len(r.cum_time)
+    ti = max(0.0, min(float(n_cum - 1), float(idx_f)))
+    ii = int(ti)
+    ff = ti - ii
+    if n_cum >= 2 and ii < n_cum - 1:
+        t_sec = r.cum_time[ii] + (r.cum_time[ii + 1] - r.cum_time[ii]) * ff
+    elif n_cum >= 1:
+        t_sec = r.cum_time[min(ii, n_cum - 1)]
+    else:
+        t_sec = 0.0
+
+    angle = 0.0
+    d = max(3.0, (x1 - x0) / 220.0)
+    xa, xb = max(x0, cur_x - d), min(x1, cur_x + d)
+    if xb - xa > 1e-6:
+        dy = _curve_y_at(pts, xb) - _curve_y_at(pts, xa)
+        angle = -math.degrees(math.atan2(dy, xb - xa))
+
+    mk = _climber_marker(marker_h, t_sec)
     if mk is not None:
-        mx = int(round(cur_x - mk.width / 2.0))
-        my = int(round(cur_y - mk.height))
+        mk, ax, ay = _rotate_climber(mk, angle)
+    else:
+        mk = _donkey_marker(marker_h)     # 素材缺失时回退旧驴头
+        ax = mk.width / 2.0 if mk is not None else 0.0
+        ay = float(mk.height) if mk is not None else 0.0
+    if mk is not None:
+        mx = int(round(cur_x - ax))
+        my = int(round(cur_y + head - ay))
         left, top = max(0, mx), max(0, my)
         right = min(img.width, mx + mk.width)
         bottom = min(img.height, my + mk.height)
