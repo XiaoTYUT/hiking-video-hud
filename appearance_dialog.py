@@ -43,6 +43,10 @@ SIZE_ITEMS = [
     ("elev", "elev_profile_w", "海拔图宽度", 120, 1600, 10, 0,
      "show_elev_profile"),
     ("elev", "elev_profile_h", "海拔图高度", 80, 900, 5, 0, "elev_profile_w"),
+    ("timebar", "time_elev_bar_w", "时间海拔条宽度", 200, 3800, 10, 0,
+     "show_time_elev_bar"),
+    ("timebar", "time_elev_bar_h", "时间海拔条高度", 40, 600, 5, 0,
+     "time_elev_bar_w"),
     ("ring", "progress_ring_size", "进度环大小", 50, 900, 5, 0,
      "show_progress_ring"),
     ("heart", "hr_card_w", "心率卡宽度", 100, 900, 10, 0, "show_heart_card"),
@@ -53,6 +57,7 @@ SIZE_ITEMS = [
 
 # 尺寸项所在页 → 页面里的分组标题
 PAGE_GROUP = {"panel": "面板背景", "gauge": "动态坡度仪", "elev": "海拔一览图",
+              "timebar": "时间海拔条",
               "ring": "进度环", "heart": "心率卡", "track": "轨迹"}
 
 # 地图导航项：(属性, 标签, 类型, 其余参数)
@@ -87,6 +92,7 @@ GROUP_PAGES = {
     "面板背景": "panel",
     "动态坡度仪": "gauge",
     "海拔一览图": "elev",
+    "时间海拔条": "timebar",
     "进度环": "ring",
     "心率卡": "heart",
     "心率模型": "heart",
@@ -103,6 +109,9 @@ COMBO_LABELS = {
                             ("紧凑胶囊", "capsule")],
     "hr_card_style": [("心跳声呐（推荐）", "pulse"),
                       ("心电波形（ECG）", "ecg")],
+    "time_elev_bar_style": [("半透明底条", "strip"), ("裸线", "bare")],
+    "time_bar_node_style": [("实线", "solid"), ("虚线", "dashed"),
+                            ("点线", "dotted")],
     "position_style": [("红点光晕", "dot"), ("驴头图标", "donkey")],
 }
 
@@ -130,6 +139,14 @@ DEFAULTS = {
     "ring_progress_color": tuple(RING_PROGRESS_DEFAULT),
     "show_elev_profile": True,
     "elev_title_scale": 1.0, "elev_stat_scale": 1.0, "elev_axis_scale": 1.0,
+    "show_time_elev_bar": False, "time_elev_bar_style": "strip",
+    "time_bar_bg_color": (14, 18, 26), "time_bar_bg_alpha": 35,
+    "time_bar_border_color": (255, 255, 255), "time_bar_border_alpha": 14,
+    "time_bar_walk_color": (255, 205, 80), "time_bar_unwalk_alpha": 45,
+    "time_bar_area": True, "time_bar_area_alpha": 16, "time_bar_line_w": 3.0,
+    "time_bar_node_style": "dashed", "time_bar_node_alpha": 30,
+    "time_bar_node_font_size": 18, "time_bar_time_font_size": 14,
+    "time_bar_marker_size": 34,
     "show_heart_card": True, "hr_card_style": "pulse",
     "hr_age": 35, "hr_rest": 62, "hr_vo2max": 42,
     "hr_tau_up": 40, "hr_tau_down": 100, "hr_alt_k": 0.0,
@@ -146,6 +163,7 @@ DEFAULTS = {
     # 尺寸 / 缩放 / 地图（不属于共享样式，只随工程保存）
     "panel_scale": 1.0, "trajectory_scale": 1.0, "slope_gauge_size": 140.0,
     "elev_profile_w": 360.0, "elev_profile_h": 190.0,
+    "time_elev_bar_w": 1760.0, "time_elev_bar_h": 90.0,
     "progress_ring_size": 140.0, "hr_card_w": 300.0, "hr_card_h": 170.0,
     "show_map": False, "map_show_trajectory": False, "map_traj_ahead_m": 0.0,
     "map_zoom": 15, "map_scale": 1.0, "map_shape": "rect",
@@ -200,11 +218,13 @@ class AppearanceDialog(QDialog):
         p1, l1 = _scroll_page()
         p2, l2 = _scroll_page()
         p_elev, l_elev = _scroll_page()
+        p_time, l_time = _scroll_page()
         p_ring, l_ring = _scroll_page()
         p_heart, l_heart = _scroll_page()
         panel_tabs.addTab(p1, "面板与背景")
         panel_tabs.addTab(p2, "动态坡度仪")
         panel_tabs.addTab(p_elev, "海拔一览图")
+        panel_tabs.addTab(p_time, "时间海拔条")
         panel_tabs.addTab(p_ring, "进度环")
         panel_tabs.addTab(p_heart, "心率卡")
         tabs.addTab(panel_tabs, "数据面板")
@@ -214,8 +234,8 @@ class AppearanceDialog(QDialog):
         p_track, l_track = _scroll_page()
         tabs.addTab(p_track, "轨迹与标注")
 
-        pages = {"panel": l1, "gauge": l2, "elev": l_elev, "ring": l_ring,
-                 "heart": l_heart, "track": l_track}
+        pages = {"panel": l1, "gauge": l2, "elev": l_elev, "timebar": l_time,
+                 "ring": l_ring, "heart": l_heart, "track": l_track}
 
         # 数据项显示
         fg = QGroupBox("数据项显示")
@@ -234,8 +254,8 @@ class AppearanceDialog(QDialog):
         for page, attr, label, lo, hi, step, dec, anchor in SIZE_ITEMS:
             size_by_title.setdefault(PAGE_GROUP[page], []).append(
                 ("size", attr, label, lo, hi, step, dec, anchor))
-        for title in ("面板背景", "动态坡度仪", "海拔一览图", "进度环",
-                      "心率卡", "心率模型", "心率卡外观", "轨迹"):
+        for title in ("面板背景", "动态坡度仪", "海拔一览图", "时间海拔条",
+                      "进度环", "心率卡", "心率模型", "心率卡外观", "轨迹"):
             rows = [("style",) + item for item in by_title[title]]
             for spec in size_by_title.get(title, ()):
                 anchor = spec[-1]

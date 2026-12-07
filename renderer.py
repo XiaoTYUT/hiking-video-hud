@@ -825,6 +825,33 @@ def elev_profile_range(elevs: List[float]) -> Tuple[float, float, float, float]:
     return lo, hi, lo - 0.10 * span, hi + 0.10 * span
 
 
+# ─────────────── 时间海拔条配色 / 布局（渲染端与 GUI 预览共用） ───────────────
+
+TIME_BAR_BG = (14, 18, 26)             # 半透明底条颜色（alpha 由用户配置）
+TIME_BAR_BORDER = (255, 255, 255)      # 底条细边框
+TIME_BAR_WALK = (255, 205, 80)         # 已走曲线（暖黄）
+TIME_BAR_LINE = (255, 255, 255, 225)   # 未走曲线（白）
+TIME_BAR_NODE = (255, 255, 255)        # 关键点竖线/圆点
+
+
+def time_elev_bar_layout(w: float, h: float) -> dict:
+    """时间海拔条布局（按条宽高取比例；渲染端与 GUI 共用同一套常量）。"""
+    k = max(0.5, min(w / 1200.0, h / 90.0))
+    pad_top = max(10.0, 26 * k)        # 顶部留出关键点名称
+    pad_bottom = max(14.0, 26 * k)     # 底部留出时间标签
+    return {
+        "k": k,
+        "radius": 12 * k,
+        "pad_x": max(10.0, 22 * k),
+        "pad_top": pad_top,
+        "pad_bottom": pad_bottom,
+        "line_w": max(1.0, 3.0 * k),
+        "node_dot_r": max(1.5, 3.5 * k),
+        "node_gap": max(2.0, 5.0 * k),     # 名称与曲线/竖线的间距
+        "time_y": h - pad_bottom + max(4.0, 4.0 * k),
+    }
+
+
 # ─────────────────────── 坐标投影 ───────────────────────
 
 def compute_projection(points: List[Point], width: int, height: int,
@@ -1090,6 +1117,33 @@ class Renderer:
         self.elev_profile_pos: Tuple[float, float] = (
             float(width - 384), float(height - 214))
         self._elev_cache = None              # 静态底图缓存（bg + 面积 + 曲线 + 刻度）
+
+        # 时间海拔条：横轴按播放时间展开的海拔剖面（默认不显示，避免破坏旧布局）
+        # strip=半透明底条 / bare=裸线；关键点用竖线 + 名称标出
+        self.show_time_elev_bar: bool = False
+        self.time_elev_bar_style: str = "strip"
+        self.time_elev_bar_w: float = float(max(200, width - 160))
+        self.time_elev_bar_h: float = 90.0
+        self.time_elev_bar_pos: Tuple[float, float] = (
+            80.0, float(height) - 140.0)
+        # 外观
+        self.time_bar_bg_color: Tuple[int, int, int] = TIME_BAR_BG
+        self.time_bar_bg_alpha: float = 35.0
+        self.time_bar_border_color: Tuple[int, int, int] = TIME_BAR_BORDER
+        self.time_bar_border_alpha: float = 14.0
+        self.time_bar_walk_color: Tuple[int, int, int] = TIME_BAR_WALK
+        self.time_bar_unwalk_alpha: float = 45.0
+        self.time_bar_area: bool = True
+        self.time_bar_area_alpha: float = 16.0
+        self.time_bar_line_w: float = 3.0
+        self.time_bar_node_style: str = "dashed"   # solid / dashed / dotted
+        self.time_bar_node_alpha: float = 30.0
+        self.time_bar_node_font_size: float = 18.0
+        self.time_bar_time_font_size: float = 14.0
+        self.time_bar_marker_size: float = 34.0
+        self._time_bar_fracs_cache = None    # 点索引 → 播放时间比例
+        self._time_bar_marks_cache = None    # 关键点在海报条上的位置
+        self._time_bar_cache = None          # 静态底图缓存
 
         # 心率卡：样式 pulse=心跳声呐 / ecg=心电波形；心率由速度 + 坡度模型推导
         self.show_heart_card: bool = True
@@ -1363,6 +1417,9 @@ class Renderer:
         state["font_small"] = None
         state["font_title"] = None
         state["_elev_cache"] = None      # 静态底图缓存不随快照传输，子进程懒构建
+        state["_time_bar_cache"] = None
+        state["_time_bar_fracs_cache"] = None
+        state["_time_bar_marks_cache"] = None
         state["_hr_cache"] = None        # 心电卡静态底图同样不入快照
         state["_hr_jit"] = None          # 逐秒抖动序列子进程懒构建
         return state
@@ -1403,6 +1460,32 @@ class Renderer:
             self.elev_profile_pos = (float(self.width - 384),
                                      float(self.height - 214))
         self._elev_cache = None
+        # 兼容旧快照：补齐时间海拔条属性
+        self.show_time_elev_bar = getattr(self, "show_time_elev_bar", False)
+        self.time_elev_bar_style = getattr(self, "time_elev_bar_style", "strip")
+        self.time_elev_bar_w = getattr(
+            self, "time_elev_bar_w", float(max(200, self.width - 160)))
+        self.time_elev_bar_h = getattr(self, "time_elev_bar_h", 90.0)
+        if not hasattr(self, "time_elev_bar_pos"):
+            self.time_elev_bar_pos = (80.0, float(self.height) - 140.0)
+        for _k, _d in (("time_bar_bg_color", TIME_BAR_BG),
+                       ("time_bar_bg_alpha", 35.0),
+                       ("time_bar_border_color", TIME_BAR_BORDER),
+                       ("time_bar_border_alpha", 14.0),
+                       ("time_bar_walk_color", TIME_BAR_WALK),
+                       ("time_bar_unwalk_alpha", 45.0),
+                       ("time_bar_area", True),
+                       ("time_bar_area_alpha", 16.0),
+                       ("time_bar_line_w", 3.0),
+                       ("time_bar_node_style", "dashed"),
+                       ("time_bar_node_alpha", 30.0),
+                       ("time_bar_node_font_size", 18.0),
+                       ("time_bar_time_font_size", 14.0),
+                       ("time_bar_marker_size", 34.0)):
+            setattr(self, _k, getattr(self, _k, _d))
+        self._time_bar_fracs_cache = None
+        self._time_bar_marks_cache = None
+        self._time_bar_cache = None
         # 兼容旧快照：补齐关键节点属性
         self.node_radius = getattr(self, "node_radius", 8.0)
         self.node_text_alpha_pct = getattr(self, "node_text_alpha_pct", 100.0)
@@ -1522,7 +1605,7 @@ class Renderer:
         （每帧连续变化，不再整点跳变）。
 
         only_layer：分件导出专用。传入时只画对应那一层（"track"/"map"/
-        "panel"/"gauge"/"elev"/"ring"/"heart"），其他组件整体跳过——
+        "panel"/"gauge"/"elev"/"timebar"/"ring"/"heart"），其他组件整体跳过——
         即使别的组件叠在本层矩形内，导出视频里也不会带过来。
         """
         n = len(self.points)
@@ -1563,6 +1646,11 @@ class Renderer:
         if (only_layer is None or only_layer == "elev") \
                 and getattr(self, "show_elev_profile", False):
             self._draw_elev_profile(img, d, idx_f)
+
+        # 5b) 时间海拔条（横轴按播放时间展开的海拔剖面 + 关键点竖线）
+        if (only_layer is None or only_layer == "timebar") \
+                and getattr(self, "show_time_elev_bar", False):
+            self._draw_time_elev_bar(img, d, idx_f)
 
         # 6) 模拟心电卡（心率由速度/坡度推导；卡片内不显示速度与坡度）
         if (only_layer is None or only_layer == "heart") \
@@ -1849,6 +1937,128 @@ class Renderer:
         if layer is not None:
             # 裁剪到画布内，允许面板拖出边界一部分
             self._blit_clipped(img, layer, self.elev_profile_pos, ss)
+
+    # ── 时间海拔条 ──
+
+    def _time_bar_fracs(self) -> List[float]:
+        """每个轨迹点对应的「播放时间比例」0..1（横轴按时间，不按里程）。
+
+        均匀模式：cum_time / when_span；
+        分段模式：按 cuts/durations 分段线性映射到播放时间，末帧刚好 100%。
+        """
+        n = len(self.points)
+        if n < 2:
+            return [0.0] * n
+        seg = self.segments or None
+        seg_key = (tuple(float(c) for c in seg[0]) if seg else (),
+                   tuple(float(d) for d in seg[1]) if seg else ())
+        key = (n, round(float(self.when_span_s), 3), seg_key,
+               tuple(self.subrange) if self.subrange else None)
+        cache = getattr(self, "_time_bar_fracs_cache", None)
+        if isinstance(cache, tuple) and cache[0] == key:
+            return cache[1]
+
+        fracs = None
+        if seg and seg[1] and len(seg[1]) == len(seg[0]) + 1:
+            bounds = [0.0] + [float(c) for c in seg[0]] + [1.0]
+            durs = [float(d) for d in seg[1]]
+            seg_idx = [max(0, min(n - 1, int(round(b * (n - 1)))))
+                       for b in bounds]
+            seg_t = [self.cum_time[i] for i in seg_idx]
+            total = sum(durs) or 1.0
+            cum = [0.0]
+            for d in durs:
+                cum.append(cum[-1] + d)
+            trial = [0.0] * n
+            for s, dur in enumerate(durs):
+                ia, ib = seg_idx[s], seg_idx[s + 1]
+                ta, tb = seg_t[s], seg_t[s + 1]
+                for i in range(ia, ib + 1):
+                    if tb > ta:
+                        u = (self.cum_time[i] - ta) / (tb - ta)
+                    else:
+                        u = 0.0 if i == ia else 1.0
+                    u = max(0.0, min(1.0, u))
+                    trial[i] = (cum[s] + u * dur) / total
+            if trial[-1] > 0.5:          # 分段映射有效（末点接近 1）
+                fracs = trial
+        if fracs is None:
+            span = self.when_span_s if self.when_span_s > 0 else 1.0
+            fracs = [max(0.0, min(1.0, t / span)) for t in self.cum_time]
+
+        # 保证单调 + 端点精确（分段边界可能有浮点回退）
+        for i in range(1, n):
+            if fracs[i] < fracs[i - 1]:
+                fracs[i] = fracs[i - 1]
+        fracs[0] = 0.0
+        fracs[-1] = 1.0
+        self._time_bar_fracs_cache = (key, fracs)
+        return fracs
+
+    def _time_bar_frac_at(self, idx_f: float) -> float:
+        """浮点索引 → 播放时间比例（帧间连续插值）。"""
+        n = len(self.points)
+        if n < 2:
+            return 0.0
+        fracs = self._time_bar_fracs()
+        idx = max(0.0, min(float(n - 1), float(idx_f)))
+        i = int(idx)
+        f = idx - i
+        if i >= n - 1:
+            return fracs[-1]
+        return fracs[i] + (fracs[i + 1] - fracs[i]) * f
+
+    def _node_bar_marks(self) -> list:
+        """关键节点在时间海拔条上的位置 [(名称, 时间比例, 海拔), ...]。
+
+        节点经纬度 → 最近轨迹点（投影后像素距离最小），取该点的时间比例与海拔；
+        结果按节点/轨迹/画布缓存，避免逐帧最近邻搜索。
+        """
+        n = len(self.points)
+        if n < 2 or not self.key_nodes or not self.base_projected:
+            return []
+        seg = self.segments or None
+        key = (tuple((str(a), round(float(b), 6), round(float(c), 6))
+                     for a, b, c, *_ in self.key_nodes),
+               n, self.width, self.height,
+               tuple(float(c) for c in seg[0]) if seg else (),
+               tuple(float(d) for d in seg[1]) if seg else (),
+               tuple(self.subrange) if self.subrange else None)
+        cache = getattr(self, "_time_bar_marks_cache", None)
+        if isinstance(cache, tuple) and cache[0] == key:
+            return cache[1]
+
+        fracs = self._time_bar_fracs()
+        out = []
+        for node in self.key_nodes:
+            name, lon, lat = node[0], node[1], node[2]
+            try:
+                nx, ny = self._project(float(lon), float(lat))
+            except (TypeError, ValueError):
+                continue
+            best_i, best_d = 0, float("inf")
+            for i, (px, py) in enumerate(self.base_projected):
+                d = (px - nx) ** 2 + (py - ny) ** 2
+                if d < best_d:
+                    best_d, best_i = d, i
+                    if d < 1e-6:
+                        break
+            out.append((str(name), fracs[best_i],
+                        float(self.points_smoothed[best_i][2])))
+        self._time_bar_marks_cache = (key, out)
+        return out
+
+    def _draw_time_elev_bar(self, img: Image.Image, d: ImageDraw.ImageDraw,
+                            idx_f: float) -> None:
+        """绘制时间海拔条：整条海拔剖面（横轴=播放时间）+ 已走进度 + 关键点竖线。"""
+        if len(self.points) < 2:
+            return
+        from dashboard_skia import render_time_elev_bar_rgba
+
+        ss = int(getattr(self, "_ss", 1) or 1)
+        layer = render_time_elev_bar_rgba(self, idx_f, ss)
+        if layer is not None:
+            self._blit_clipped(img, layer, self.time_elev_bar_pos, ss)
 
     # ── 模拟心电卡 ──
 

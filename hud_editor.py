@@ -49,6 +49,7 @@ COMPONENTS = [
     ("gauge", "坡度仪", "show_slope_gauge"),
     ("ring", "进度环", "show_progress_ring"),
     ("elev", "海拔剖面", "show_elev_profile"),
+    ("timebar", "时间海拔条", "show_time_elev_bar"),
     ("heart", "心率卡", "show_heart_card"),
 ]
 
@@ -153,6 +154,9 @@ class HudCanvas(QWidget):
         if key == "elev":
             return QRectF(*r.elev_profile_pos, r.elev_profile_w,
                           r.elev_profile_h)
+        if key == "timebar":
+            return QRectF(*r.time_elev_bar_pos, r.time_elev_bar_w,
+                          r.time_elev_bar_h)
         if key == "heart":
             return QRectF(*r.hr_card_pos, r.hr_card_w, r.hr_card_h)
         return None
@@ -166,6 +170,7 @@ class HudCanvas(QWidget):
                  "gauge": r.show_slope_gauge,
                  "ring": r.show_progress_ring,
                  "elev": r.show_elev_profile,
+                 "timebar": r.show_time_elev_bar,
                  "heart": r.show_heart_card}
         return flags.get(key, False)
 
@@ -337,6 +342,7 @@ class HudCanvas(QWidget):
         r = self.renderer
         attrs = {"panel": "panel_pos", "gauge": "slope_gauge_pos",
                  "ring": "progress_ring_pos", "elev": "elev_profile_pos",
+                 "timebar": "time_elev_bar_pos",
                  "heart": "hr_card_pos"}
         if key == "track":
             ox, oy = r.trajectory_offset
@@ -359,6 +365,9 @@ class HudCanvas(QWidget):
         elif key == "elev":
             r.elev_profile_w = max(120.0, r.elev_profile_w * f)
             r.elev_profile_h = max(80.0, r.elev_profile_h * f)
+        elif key == "timebar":
+            r.time_elev_bar_w = max(200.0, r.time_elev_bar_w * f)
+            r.time_elev_bar_h = max(40.0, r.time_elev_bar_h * f)
         elif key == "heart":
             r.hr_card_w = max(100.0, r.hr_card_w * f)
             r.hr_card_h = max(60.0, r.hr_card_h * f)
@@ -1330,6 +1339,7 @@ class HudEditor(QMainWindow):
             "show_slope_gauge": r.show_slope_gauge,
             "show_progress_ring": r.show_progress_ring,
             "show_elev_profile": r.show_elev_profile,
+            "show_time_elev_bar": r.show_time_elev_bar,
             "show_heart_card": r.show_heart_card,
             "panel_pos": list(r.panel_pos),
             "panel_scale": r.panel_scale,
@@ -1340,6 +1350,10 @@ class HudEditor(QMainWindow):
             "elev_profile_pos": list(r.elev_profile_pos),
             "elev_profile_w": r.elev_profile_w,
             "elev_profile_h": r.elev_profile_h,
+            "time_elev_bar_style": r.time_elev_bar_style,
+            "time_elev_bar_pos": list(r.time_elev_bar_pos),
+            "time_elev_bar_w": r.time_elev_bar_w,
+            "time_elev_bar_h": r.time_elev_bar_h,
             "hr_card_pos": list(r.hr_card_pos),
             "hr_card_w": r.hr_card_w,
             "hr_card_h": r.hr_card_h,

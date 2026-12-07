@@ -306,6 +306,8 @@ class DashboardHud:
             r._draw_map(img, d, idx_f)
         if getattr(r, "show_elev_profile", False):
             r._draw_elev_profile(img, d, idx_f)
+        if getattr(r, "show_time_elev_bar", False):
+            r._draw_time_elev_bar(img, d, idx_f)
         if getattr(r, "show_heart_card", False):
             r.hr_display = self._hr_display(t_since_begin, idx_f)
             r._draw_heart_card(img, idx_f, beat_time=t)

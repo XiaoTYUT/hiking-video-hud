@@ -73,6 +73,15 @@ _PROJECT_FIELDS = (
     "map_traj_ahead_m", "map_style", "map_traj_style",
     "show_elev_profile", "elev_profile_pos",
     "elev_profile_w", "elev_profile_h",
+    "show_time_elev_bar", "time_elev_bar_style", "time_elev_bar_pos",
+    "time_elev_bar_w", "time_elev_bar_h",
+    "time_bar_bg_color", "time_bar_bg_alpha",
+    "time_bar_border_color", "time_bar_border_alpha",
+    "time_bar_walk_color", "time_bar_unwalk_alpha",
+    "time_bar_area", "time_bar_area_alpha", "time_bar_line_w",
+    "time_bar_node_style", "time_bar_node_alpha",
+    "time_bar_node_font_size", "time_bar_time_font_size",
+    "time_bar_marker_size",
     "show_progress_ring", "progress_ring_style", "progress_ring_size",
     "progress_ring_pos", "ring_progress_color",
     "show_heart_card", "hr_card_style", "hr_card_w", "hr_card_h", "hr_card_pos",
@@ -983,6 +992,148 @@ class ElevProfileItem(_InnerContentMixin, QGraphicsRectItem):
             painter.drawRoundedRect(self.rect(), 12, 12)
             painter.setPen(QColor(200, 200, 220, 180))
             painter.drawText(self.rect(), Qt.AlignCenter, "海拔一览")
+        self._paint_inner_hints(painter)
+
+
+# ─────────────────────── 时间海拔条 Item ───────────────────────
+
+class TimeElevBarItem(_InnerContentMixin, QGraphicsRectItem):
+    inner_key = "timebar"
+    """时间海拔条的 GUI 预览：直接调用视频渲染端 _draw_time_elev_bar 生成位图，
+    与成片像素级一致（WYSIWYG）。可拖拽定位 + 滚轮等比缩放。"""
+
+    def __init__(self, renderer: Renderer):
+        w = float(renderer.time_elev_bar_w)
+        h = float(renderer.time_elev_bar_h)
+        super().__init__(0, 0, w, h)
+        self.renderer = renderer
+        self._hover = False
+        self._init_inner()
+        self._base_cache = None              # 静态底图缓存（本 item 私有）
+        self._marks_cache = None             # 关键点位置缓存（本 item 私有）
+        self.setPos(renderer.time_elev_bar_pos[0], renderer.time_elev_bar_pos[1])
+        self.setBrush(QBrush(Qt.NoBrush))
+        self.setPen(QPen(Qt.NoPen))
+        self.setFlag(QGraphicsItem.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.ItemIsSelectable, True)
+        self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
+        self.setAcceptHoverEvents(True)
+        self._pix_item = QGraphicsPixmapItem(self)
+        self._pix_item.setAcceptedMouseButtons(Qt.NoButton)
+        self.refresh_preview()
+
+    def _preview_ss(self) -> int:
+        dpr = 1.0
+        sc = self.scene()
+        views = sc.views() if sc is not None else []
+        if views:
+            dpr = float(views[0].devicePixelRatioF())
+        return max(1, min(3, int(round(dpr))))
+
+    def _inner_hit(self, pos) -> bool:
+        # 时间海拔条的内容与条体同步缩放，不单独拖动内部内容
+        return False
+
+    def refresh_preview(self):
+        """用视频同一套 _draw_time_elev_bar 渲染当前预览索引的一帧。"""
+        base = self.renderer
+        if base is None or self.scene() is None or len(base.points) < 2:
+            return
+        ss = self._preview_ss()
+        w = max(40.0, float(base.time_elev_bar_w))
+        h = max(24.0, float(base.time_elev_bar_h))
+        pad = ss
+        img = Image.new(
+            "RGBA",
+            (int(round(w * ss)) + 2 * pad, int(round(h * ss)) + 2 * pad),
+            (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        r = copy.copy(base)
+        r._ss = ss
+        r.time_elev_bar_pos = (1.0, 1.0)
+        r._time_bar_cache = self._base_cache
+        r._time_bar_marks_cache = self._marks_cache
+        r._draw_time_elev_bar(img, d, base.preview_index())
+        self._base_cache = r._time_bar_cache
+        self._marks_cache = r._time_bar_marks_cache
+        buf = BytesIO()
+        img.save(buf, format="PNG")
+        pix = QPixmap()
+        pix.loadFromData(buf.getvalue(), "PNG")
+        if pix.isNull():
+            return
+        pix.setDevicePixelRatio(float(ss))
+        self._pix_item.setPixmap(pix)
+        self._pix_item.setPos(-1.0, -1.0)
+        self.update()
+
+    def sync_layout(self):
+        r = self.renderer
+        self.prepareGeometryChange()
+        self.setRect(0, 0, float(r.time_elev_bar_w),
+                     float(r.time_elev_bar_h))
+        self.setPos(*r.time_elev_bar_pos)
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+
+    def _inner_refresh(self):
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+
+    def _wheel_outer(self, event):
+        r = self.renderer
+        factor = 1.15 if _wheel_dy(event) > 0 else 1 / 1.15
+        ratio = r.time_elev_bar_h / max(1.0, r.time_elev_bar_w)
+        w = max(200.0, min(3800.0, r.time_elev_bar_w * factor))
+        h = max(40.0, min(600.0, w * ratio))
+        r.time_elev_bar_w = w
+        r.time_elev_bar_h = h
+        self.prepareGeometryChange()
+        self.setRect(0, 0, w, h)
+        self.refresh_preview()
+        if self.scene() is not None:
+            self.scene().update()
+        _notify_main_dirty(self)
+        _notify_main_scale(self, "timebar", w)
+
+    def _raise_to_top(self):
+        if self.scene() is not None:
+            max_z = max((it.zValue() for it in self.scene().items()), default=0)
+            self.setZValue(max_z + 1)
+
+    def _sync(self):
+        pos = self.pos()
+        self.renderer.time_elev_bar_pos = (pos.x(), pos.y())
+        if self.scene() is not None:
+            self.scene().update()
+        _notify_main_dirty(self)
+
+    def hoverEnterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().hoverLeaveEvent(event)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        if self.isSelected() or self._hover:
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(120, 200, 255, 160), 1, Qt.DashLine))
+            painter.drawRect(self.rect())
+            self._paint_inner_hints(painter)
+            return
+        if self._pix_item.pixmap().isNull():
+            painter.setBrush(QBrush(QColor(14, 18, 26, 90)))
+            painter.setPen(QPen(QColor(255, 255, 255, 60), 1))
+            painter.drawRoundedRect(self.rect(), 10, 10)
+            painter.setPen(QColor(200, 200, 220, 180))
+            painter.drawText(self.rect(), Qt.AlignCenter, "时间海拔条")
         self._paint_inner_hints(painter)
 
 
@@ -2633,6 +2784,7 @@ class MainWindow(QMainWindow):
         self.map_item: MapPanelItem | None = None
         self.gauge_item: SlopeGaugeItem | None = None
         self.elev_item: ElevProfileItem | None = None
+        self.time_bar_item: TimeElevBarItem | None = None
         self.ring_item: ProgressRingItem | None = None
         self.heart_item: HeartCardItem | None = None
         self.worker: RenderWorker | None = None
@@ -2763,6 +2915,7 @@ class MainWindow(QMainWindow):
         "map_pos", "map_scale", "map_size",
         "slope_gauge_pos", "slope_gauge_size",
         "elev_profile_pos", "elev_profile_w", "elev_profile_h",
+        "time_elev_bar_pos", "time_elev_bar_w", "time_elev_bar_h",
         "progress_ring_pos", "progress_ring_size",
         "hr_card_pos", "hr_card_w", "hr_card_h",
     )
@@ -2848,6 +3001,8 @@ class MainWindow(QMainWindow):
             for kind, name, cls in (("map", "map_item", MapPanelItem),
                                     ("gauge", "gauge_item", SlopeGaugeItem),
                                     ("elev", "elev_item", ElevProfileItem),
+                                    ("timebar", "time_bar_item",
+                                     TimeElevBarItem),
                                     ("ring", "ring_item", ProgressRingItem),
                                     ("heart", "heart_item", HeartCardItem)):
                 self._ensure_item(kind, name, cls)
@@ -3376,6 +3531,8 @@ class MainWindow(QMainWindow):
             "show_map": ("map", "map_item", MapPanelItem),
             "show_slope_gauge": ("gauge", "gauge_item", SlopeGaugeItem),
             "show_elev_profile": ("elev", "elev_item", ElevProfileItem),
+            "show_time_elev_bar": ("timebar", "time_bar_item",
+                                   TimeElevBarItem),
             "show_progress_ring": ("ring", "ring_item", ProgressRingItem),
             "show_heart_card": ("heart", "heart_item", HeartCardItem),
         }
@@ -3421,7 +3578,9 @@ class MainWindow(QMainWindow):
         """按 renderer 的显示开关创建/移除对应的画布预览项。"""
         r = self.renderer
         on = {"map": r.show_map, "gauge": r.show_slope_gauge,
-              "elev": r.show_elev_profile, "ring": r.show_progress_ring,
+              "elev": r.show_elev_profile,
+              "timebar": r.show_time_elev_bar,
+              "ring": r.show_progress_ring,
               "heart": r.show_heart_card}[kind]
         item = getattr(self, attr_name)
         if on and item is None:
@@ -3482,7 +3641,8 @@ class MainWindow(QMainWindow):
         self._preview_timer.stop()
         if self.renderer is not None:
             self.renderer.preview_idx = -1.0
-        for item in (self.elev_item, self.ring_item, self.heart_item):
+        for item in (self.elev_item, self.time_bar_item,
+                     self.ring_item, self.heart_item):
             if item is not None:
                 item.refresh_preview()
         if self.gauge_item is not None:
@@ -3510,6 +3670,8 @@ class MainWindow(QMainWindow):
             self.gauge_item.update()
         if self.elev_item is not None:
             self.elev_item.refresh_preview()
+        if self.time_bar_item is not None:
+            self.time_bar_item.refresh_preview()
         if self.ring_item is not None:
             self.ring_item.refresh_preview()
         if self.heart_item is not None:
@@ -3727,6 +3889,8 @@ class MainWindow(QMainWindow):
                                      r.slope_gauge_pos[1] * sy)
                 r.elev_profile_pos = (r.elev_profile_pos[0] * sx,
                                       r.elev_profile_pos[1] * sy)
+                r.time_elev_bar_pos = (r.time_elev_bar_pos[0] * sx,
+                                       r.time_elev_bar_pos[1] * sy)
                 r.progress_ring_pos = (r.progress_ring_pos[0] * sx,
                                        r.progress_ring_pos[1] * sy)
                 r.hr_card_pos = (r.hr_card_pos[0] * sx, r.hr_card_pos[1] * sy)
@@ -3758,6 +3922,8 @@ class MainWindow(QMainWindow):
         r.slope_gauge_pos = clamp(r.slope_gauge_pos, gw, gh)
         r.elev_profile_pos = clamp(r.elev_profile_pos,
                                    r.elev_profile_w, r.elev_profile_h)
+        r.time_elev_bar_pos = clamp(r.time_elev_bar_pos,
+                                    r.time_elev_bar_w, r.time_elev_bar_h)
         rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
         r.progress_ring_pos = clamp(r.progress_ring_pos, rw, rh)
         r.hr_card_pos = clamp(r.hr_card_pos, r.hr_card_w, r.hr_card_h)
@@ -3787,6 +3953,8 @@ class MainWindow(QMainWindow):
             self.gauge_item._sync()
         if self.elev_item is not None:
             self.elev_item.sync_layout()
+        if self.time_bar_item is not None:
+            self.time_bar_item.sync_layout()
         if self.ring_item is not None:
             self.ring_item.sync_layout()
         if self.heart_item is not None:
@@ -4083,6 +4251,25 @@ class MainWindow(QMainWindow):
                 pass
         if self.elev_item is not None:
             self.elev_item.sync_layout()
+        # 时间海拔条位置/大小恢复
+        tp = s.get("time_elev_bar_pos")
+        if tp:
+            try:
+                self.renderer.time_elev_bar_pos = (float(tp[0]), float(tp[1]))
+            except (TypeError, ValueError, IndexError):
+                pass
+        if s.get("time_elev_bar_w") is not None:
+            try:
+                self.renderer.time_elev_bar_w = float(s["time_elev_bar_w"])
+            except (TypeError, ValueError):
+                pass
+        if s.get("time_elev_bar_h") is not None:
+            try:
+                self.renderer.time_elev_bar_h = float(s["time_elev_bar_h"])
+            except (TypeError, ValueError):
+                pass
+        if self.time_bar_item is not None:
+            self.time_bar_item.sync_layout()
         # 进度环位置/大小恢复
         rp = s.get("progress_ring_pos")
         if rp:
@@ -4144,6 +4331,8 @@ class MainWindow(QMainWindow):
             self.gauge_item._sync()
         if self.elev_item is not None:
             self.elev_item.sync_layout()
+        if self.time_bar_item is not None:
+            self.time_bar_item.sync_layout()
         if self.ring_item is not None:
             self.ring_item.sync_layout()
         if self.heart_item is not None:
@@ -4285,6 +4474,13 @@ class MainWindow(QMainWindow):
             self.elev_item = ElevProfileItem(self.renderer)
             self.scene.addItem(self.elev_item)
             self.elev_item.refresh_preview()
+
+        # 时间海拔条（默认关闭，勾选后显示）
+        self.time_bar_item = None
+        if self.renderer.show_time_elev_bar:
+            self.time_bar_item = TimeElevBarItem(self.renderer)
+            self.scene.addItem(self.time_bar_item)
+            self.time_bar_item.refresh_preview()
 
         # 进度环（仅当用户勾选时显示）
         self.ring_item = None
@@ -4608,6 +4804,12 @@ class MainWindow(QMainWindow):
                        r.elev_profile_w, r.elev_profile_h)
             if box:
                 parts.append(("dashboard_05_海拔图", box, "elev"))
+        # 时间海拔条
+        if r.show_time_elev_bar:
+            box = clip(r.time_elev_bar_pos[0], r.time_elev_bar_pos[1],
+                       r.time_elev_bar_w, r.time_elev_bar_h)
+            if box:
+                parts.append(("dashboard_08_时间海拔条", box, "timebar"))
         # 进度环
         if r.show_progress_ring:
             rw, rh = ring_footprint(r.progress_ring_style, r.progress_ring_size)
@@ -4818,6 +5020,44 @@ class MainWindow(QMainWindow):
                                 if self.renderer else 1.0),
             "elev_profile_pos": (list(self.renderer.elev_profile_pos)
                                  if self.renderer else [1536.0, 866.0]),
+            "show_time_elev_bar": (self.renderer.show_time_elev_bar
+                                   if self.renderer else False),
+            "time_elev_bar_style": (self.renderer.time_elev_bar_style
+                                    if self.renderer else "strip"),
+            "time_elev_bar_w": (self.renderer.time_elev_bar_w
+                                if self.renderer else 1760.0),
+            "time_elev_bar_h": (self.renderer.time_elev_bar_h
+                                if self.renderer else 90.0),
+            "time_elev_bar_pos": (list(self.renderer.time_elev_bar_pos)
+                                  if self.renderer else [80.0, 940.0]),
+            "time_bar_bg_color": (list(self.renderer.time_bar_bg_color)
+                                  if self.renderer else [14, 18, 26]),
+            "time_bar_bg_alpha": (self.renderer.time_bar_bg_alpha
+                                  if self.renderer else 35.0),
+            "time_bar_border_color": (list(self.renderer.time_bar_border_color)
+                                      if self.renderer else [255, 255, 255]),
+            "time_bar_border_alpha": (self.renderer.time_bar_border_alpha
+                                      if self.renderer else 14.0),
+            "time_bar_walk_color": (list(self.renderer.time_bar_walk_color)
+                                    if self.renderer else [255, 205, 80]),
+            "time_bar_unwalk_alpha": (self.renderer.time_bar_unwalk_alpha
+                                      if self.renderer else 45.0),
+            "time_bar_area": (self.renderer.time_bar_area
+                              if self.renderer else True),
+            "time_bar_area_alpha": (self.renderer.time_bar_area_alpha
+                                    if self.renderer else 16.0),
+            "time_bar_line_w": (self.renderer.time_bar_line_w
+                                if self.renderer else 3.0),
+            "time_bar_node_style": (self.renderer.time_bar_node_style
+                                    if self.renderer else "dashed"),
+            "time_bar_node_alpha": (self.renderer.time_bar_node_alpha
+                                    if self.renderer else 30.0),
+            "time_bar_node_font_size": (self.renderer.time_bar_node_font_size
+                                        if self.renderer else 18.0),
+            "time_bar_time_font_size": (self.renderer.time_bar_time_font_size
+                                        if self.renderer else 14.0),
+            "time_bar_marker_size": (self.renderer.time_bar_marker_size
+                                     if self.renderer else 34.0),
             "show_progress_ring": (self.renderer.show_progress_ring
                                    if self.renderer else False),
             "progress_ring_style": (self.renderer.progress_ring_style
