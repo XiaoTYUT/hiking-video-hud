@@ -407,7 +407,48 @@ def _panel_span_h(r) -> float:
     return max(text_h, text_h + 2 * pad, 1.0)
 
 
-class _InnerContentMixin:
+_CANVAS_SNAP_PX = 10.0    # 拖动组件时吸附画框边缘的屏幕像素阈值
+
+
+def _snap_to_canvas(item, pos):
+    """把组件左上角位置吸附到画框（场景矩形）的四条边。"""
+    scene = item.scene()
+    if scene is None:
+        return pos
+    frame = scene.sceneRect()
+    if frame.isEmpty():
+        return pos
+    w = item.rect().width() * item.scale()
+    h = item.rect().height() * item.scale()
+    views = scene.views()
+    view_scale = abs(views[0].transform().m11()) if views else 1.0
+    tol = _CANVAS_SNAP_PX / max(0.05, view_scale)
+    x, y = float(pos.x()), float(pos.y())
+    fx0, fy0, fx1, fy1 = (frame.left(), frame.top(),
+                          frame.right(), frame.bottom())
+    if abs(x - fx0) <= tol:
+        x = fx0
+    elif abs(x + w - fx1) <= tol:
+        x = fx1 - w
+    if abs(y - fy0) <= tol:
+        y = fy0
+    elif abs(y + h - fy1) <= tol:
+        y = fy1 - h
+    return QPointF(x, y)
+
+
+class _CanvasSnapMixin:
+    """组件整体拖动时靠近画框边缘自动吸附。"""
+
+    def itemChange(self, change, value):
+        if (change == QGraphicsItem.ItemPositionChange
+                and self.scene() is not None
+                and self.scene().mouseGrabberItem() is self):
+            value = _snap_to_canvas(self, value)
+        return super().itemChange(change, value)
+
+
+class _InnerContentMixin(_CanvasSnapMixin):
     """组件内部数据（文字/数值）的整体拖动、滚轮缩放与中线辅助线。
 
     组件边缘留给整卡拖动/缩放，内部区域用于调整内容；子类提供 cell key、
@@ -633,7 +674,7 @@ class DataPanelItem(_InnerContentMixin, QGraphicsRectItem):
 
 # ─────────────────────── 可拖拽地图导航面板 Item ───────────────────────
 
-class MapPanelItem(QGraphicsRectItem):
+class MapPanelItem(_CanvasSnapMixin, QGraphicsRectItem):
     """地图导航面板的 GUI 预览：直接复用视频渲染代码绘制「视频首帧」的完整地图
     （瓦片底图 + 位置箭头 + 指北针 + 边框 + 可选轨迹），
     调整缩放级别/形状/朝向/文字图例/箭头等设置都会即时刷新预览。
@@ -1271,7 +1312,7 @@ class ProgressRingItem(_InnerContentMixin, QGraphicsRectItem):
 
 # ─────────────────────── 模拟心电卡 Item ───────────────────────
 
-class HeartCardItem(QGraphicsRectItem):
+class HeartCardItem(_CanvasSnapMixin, QGraphicsRectItem):
     """模拟心电卡的 GUI 预览：直接调用视频渲染端 _draw_heart_card 生成位图，
     与成片像素级一致（WYSIWYG）。空白区拖拽/滚轮调整整卡；
     标题、数字和心形可分别拖动、滚轮缩放。
