@@ -80,7 +80,7 @@ _PROJECT_FIELDS = (
     "time_bar_walk_color", "time_bar_unwalk_alpha",
     "time_bar_area", "time_bar_area_alpha", "time_bar_line_w",
     "time_bar_node_style", "time_bar_node_alpha",
-    "time_bar_node_font_size", "time_bar_time_font_size",
+    "time_bar_node_font_size",
     "time_bar_marker_size",
     "show_progress_ring", "progress_ring_style", "progress_ring_size",
     "progress_ring_pos", "ring_progress_color",
@@ -5097,8 +5097,6 @@ class MainWindow(QMainWindow):
                                     if self.renderer else 30.0),
             "time_bar_node_font_size": (self.renderer.time_bar_node_font_size
                                         if self.renderer else 18.0),
-            "time_bar_time_font_size": (self.renderer.time_bar_time_font_size
-                                        if self.renderer else 14.0),
             "time_bar_marker_size": (self.renderer.time_bar_marker_size
                                      if self.renderer else 34.0),
             "show_progress_ring": (self.renderer.show_progress_ring

@@ -838,17 +838,16 @@ def time_elev_bar_layout(w: float, h: float) -> dict:
     """时间海拔条布局（按条宽高取比例；渲染端与 GUI 共用同一套常量）。"""
     k = max(0.5, min(w / 1200.0, h / 90.0))
     pad_top = max(10.0, 26 * k)        # 顶部留出关键点名称
-    pad_bottom = max(14.0, 26 * k)     # 底部留出时间标签
+    pad_bottom = max(3.0, 6 * k)       # 底部只留一点点余量，曲线尽量贴到底
     return {
         "k": k,
         "radius": 12 * k,
-        "pad_x": max(10.0, 22 * k),
+        "pad_x": max(2.0, 3.5 * k),    # 左右几乎不留白，曲线从端点到端点
         "pad_top": pad_top,
         "pad_bottom": pad_bottom,
         "line_w": max(1.0, 3.0 * k),
         "node_dot_r": max(1.5, 3.5 * k),
         "node_gap": max(2.0, 5.0 * k),     # 名称与曲线/竖线的间距
-        "time_y": h - pad_bottom + max(4.0, 4.0 * k),
     }
 
 
@@ -1139,7 +1138,6 @@ class Renderer:
         self.time_bar_node_style: str = "dashed"   # solid / dashed / dotted
         self.time_bar_node_alpha: float = 30.0
         self.time_bar_node_font_size: float = 18.0
-        self.time_bar_time_font_size: float = 14.0
         self.time_bar_marker_size: float = 34.0
         self._time_bar_fracs_cache = None    # 点索引 → 播放时间比例
         self._time_bar_marks_cache = None    # 关键点在海报条上的位置
@@ -1480,7 +1478,6 @@ class Renderer:
                        ("time_bar_node_style", "dashed"),
                        ("time_bar_node_alpha", 30.0),
                        ("time_bar_node_font_size", 18.0),
-                       ("time_bar_time_font_size", 14.0),
                        ("time_bar_marker_size", 34.0)):
             setattr(self, _k, getattr(self, _k, _d))
         self._time_bar_fracs_cache = None

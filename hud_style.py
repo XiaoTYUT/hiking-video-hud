@@ -97,7 +97,6 @@ STYLE_GROUPS = [
          ["solid", "dashed", "dotted"]),
         ("time_bar_node_alpha", "关键点线不透明度", "num", 0, 100, 1, 0),
         ("time_bar_node_font_size", "关键点名字号", "num", 8, 40, 1, 0),
-        ("time_bar_time_font_size", "时间标签字号", "num", 6, 40, 1, 0),
         ("time_bar_marker_size", "标记大小", "num", 10, 160, 2, 0),
     ]),
     ("心率卡", [

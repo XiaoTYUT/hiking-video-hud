@@ -703,18 +703,68 @@ def _time_bar_key(r, ss: int):
             round(float(r.time_bar_line_w), 2),
             str(r.time_bar_node_style), round(float(r.time_bar_node_alpha), 1),
             round(float(r.time_bar_node_font_size), 1),
-            round(float(r.time_bar_time_font_size), 1),
             marks, len(r.points), round(float(r.when_span_s), 3))
 
 
+def _time_bar_curve_points(xs, ys, plot_w: float):
+    """把密集轨迹点按像素列聚合 → 平滑折线点，消除细密锯齿。"""
+    n = len(xs)
+    if n <= 2:
+        return list(zip(xs, ys))
+    target = max(8, int(plot_w * 1.5))
+    if n <= target:
+        return list(zip(xs, ys))
+    win = max(1, int(math.ceil(n / float(target))))
+    pts = []
+    for i in range(0, n, win):
+        j = min(n, i + win)
+        cnt = j - i
+        pts.append((sum(xs[i:j]) / cnt, sum(ys[i:j]) / cnt))
+    return pts
+
+
+def _quad_path(pts) -> "skia.Path":
+    """中点二次贝塞尔平滑折线（不过冲、贴数据）。"""
+    path = skia.Path()
+    if not pts:
+        return path
+    path.moveTo(pts[0][0], pts[0][1])
+    for i in range(1, len(pts) - 1):
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        path.quadTo(x1, y1, (x1 + x2) / 2.0, (y1 + y2) / 2.0)
+    path.lineTo(pts[-1][0], pts[-1][1])
+    return path
+
+
+def _curve_y_at(pts, x: float) -> float:
+    """平滑折线在 x 处的 y（二分插值）。"""
+    if x <= pts[0][0]:
+        return pts[0][1]
+    if x >= pts[-1][0]:
+        return pts[-1][1]
+    lo, hi = 0, len(pts) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if pts[mid][0] <= x:
+            lo = mid
+        else:
+            hi = mid
+    xa, ya = pts[lo]
+    xb, yb = pts[hi]
+    if xb <= xa:
+        return ya
+    return ya + (yb - ya) * (x - xa) / (xb - xa)
+
+
 def _time_bar_base(r, ss: int):
-    """时间海拔条静态底图（底条 + 整条剖面 + 关键点竖线/名称 + 时间刻度）。"""
+    """时间海拔条静态底图（底条 + 整条剖面 + 关键点竖线/名称）。"""
     key = _time_bar_key(r, ss)
     cache = getattr(r, "_time_bar_cache", None)
     if isinstance(cache, dict):
         ent = cache.get(ss)
         if ent is not None and ent[0] == key:
-            return ent[1], ent[2], ent[3], ent[4], ent[5]
+            return ent[1], ent[2], ent[3]
 
     pw = max(1, int(round(r.time_elev_bar_w * ss)))
     ph = max(1, int(round(r.time_elev_bar_h * ss)))
@@ -748,14 +798,13 @@ def _time_bar_base(r, ss: int):
     fracs = r._time_bar_fracs()
     xs = [x0 + f * (x1 - x0) for f in fracs]
     ys = [y1 - (e - e_lo) / (e_hi - e_lo) * (y1 - y0) for e in elevs]
+    pts = _time_bar_curve_points(xs, ys, x1 - x0)
 
     # 整条剖面面积（暖色山形，向下淡出）
-    if r.time_bar_area and len(xs) >= 2:
-        area = skia.Path()
-        area.moveTo(x0, y1)
-        for px, py in zip(xs, ys):
-            area.lineTo(px, py)
+    if r.time_bar_area and len(pts) >= 2:
+        area = _quad_path(pts)
         area.lineTo(x1, y1)
+        area.lineTo(x0, y1)
         area.close()
         a_alpha = _pct_alpha(r.time_bar_area_alpha)
         shader = skia.GradientShader.MakeLinear(
@@ -767,17 +816,14 @@ def _time_bar_base(r, ss: int):
         c.drawPath(area, ap)
 
     # 整条剖面曲线（未走：白，按不透明度）
-    if len(xs) >= 2:
-        line = skia.Path()
-        line.moveTo(xs[0], ys[0])
-        for px, py in zip(xs[1:], ys[1:]):
-            line.lineTo(px, py)
+    if len(pts) >= 2:
         uw = _pct_alpha(r.time_bar_unwalk_alpha)
-        c.drawPath(line, _stroke(_c(TIME_BAR_LINE, uw),
-                                 max(1.0, r.time_bar_line_w * k),
-                                 skia.Paint.kRound_Cap))
+        c.drawPath(_quad_path(pts),
+                   _stroke(_c(TIME_BAR_LINE, uw),
+                           max(1.0, r.time_bar_line_w * k),
+                           skia.Paint.kRound_Cap))
 
-    # 关键点：竖线（baseline → 曲线）+ 曲线上的圆点 + 名称（防重叠）
+    # 关键点：竖线贯穿绘图区 + 曲线上的圆点 + 顶部名称（端点强制展示）
     marks = sorted(r._node_bar_marks(), key=lambda m: m[1])
     node_a = _pct_alpha(r.time_bar_node_alpha)
     node_w = max(1.0, 1.6 * k)
@@ -786,8 +832,9 @@ def _time_bar_base(r, ss: int):
     font_px = max(8.0, float(r.time_bar_node_font_size) * k)
     last_right = -1e9
     for name, frac, elev in marks:
-        nx = x0 + max(0.0, min(1.0, frac)) * (x1 - x0)
-        ny = y1 - (elev - e_lo) / (e_hi - e_lo) * (y1 - y0)
+        f = max(0.0, min(1.0, frac))
+        nx = x0 + f * (x1 - x0)
+        ny = _curve_y_at(pts, nx)
         npaint = _stroke(_c(TIME_BAR_NODE, node_a), node_w,
                          skia.Paint.kRound_Cap)
         if style_n == "dashed":
@@ -796,35 +843,27 @@ def _time_bar_base(r, ss: int):
         elif style_n == "dotted":
             npaint.setPathEffect(skia.DashPathEffect.Make(
                 [max(1.0, dash_step * 0.35), dash_step], 0.0))
-        # 竖线贯穿绘图区，曲线贴近基线时也能清楚标出关键点位置
         c.drawLine(nx, y0, nx, y1, npaint)
         c.drawCircle(nx, ny, L["node_dot_r"], _fill(_c(TIME_BAR_NODE, 235)))
 
         tw = _text_w(name, font_px)
+        # 文字整体限制在条内，端点名称自动往中间收，保证字显示完整
         tx = min(max(nx, x0 + tw / 2.0), x1 - tw / 2.0)
-        if tx - tw / 2.0 < last_right + L["node_gap"]:
-            continue                      # 名称太挤，跳过避免叠字
-        last_right = tx + tw / 2.0
+        at_end = f <= 1e-6 or f >= 1.0 - 1e-6
+        if not at_end and tx - tw / 2.0 < last_right + L["node_gap"]:
+            continue                      # 中间名称太挤，跳过避免叠字
+        last_right = max(last_right, tx + tw / 2.0)
         _text(c, name, tx, max(1.0, y0 - font_px - L["node_gap"]), font_px,
               _c((255, 255, 255, 240)), align="center",
               outline=_c((0, 0, 0, 180)), ow=stroke)
 
-    # 时间刻度：左 0:00 / 右总时长（横轴单位是时间，不是里程）
-    t_px = max(6.0, float(r.time_bar_time_font_size) * k)
-    c.drawString("0:00", x0, L["time_y"] + _text_asc(t_px),
-                 _font(t_px), _fill(_c((255, 255, 255, 170))))
-    total_txt = format_duration(r.when_span_s)
-    c.drawString(total_txt, x1 - _text_w(total_txt, t_px),
-                 L["time_y"] + _text_asc(t_px),
-                 _font(t_px), _fill(_c((255, 255, 255, 170))))
-
     img = surf.makeImageSnapshot()
     if not isinstance(cache, dict):
         r._time_bar_cache = cache = {}
-    cache[ss] = (key, img, xs, ys, L, fracs)
+    cache[ss] = (key, img, pts, L)
     while len(cache) > 4:
         cache.pop(next(iter(cache)))
-    return img, xs, ys, L, fracs
+    return img, pts, L
 
 
 def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
@@ -833,35 +872,30 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
     if n < 2:
         return None
     ss = max(1, int(round(scale)))
-    base, xs, ys, L, fracs = _time_bar_base(r, ss)
+    base, pts, L = _time_bar_base(r, ss)
     pw, ph = base.width(), base.height()
     k = L["k"]
     x0, x1 = L["pad_x"], pw - L["pad_x"]
     y0, y1 = L["pad_top"], ph - L["pad_bottom"]
 
-    idx = max(0.0, min(float(n - 1), float(idx_f)))
-    cur_frac = r._time_bar_frac_at(idx)
+    cur_frac = r._time_bar_frac_at(idx_f)
     cur_x = x0 + max(0.0, min(1.0, cur_frac)) * (x1 - x0)
-    i = int(idx)
-    f = idx - i
-    cur_y = ys[i] if i >= n - 1 else ys[i] + (ys[i + 1] - ys[i]) * f
+    cur_y = _curve_y_at(pts, cur_x)
 
     surf = _surface(pw, ph)
     c = surf.getCanvas()
     _src_image(c, base)
 
-    pts = list(zip(xs[:i + 1], ys[:i + 1]))
-    pts.append((cur_x, cur_y))
-    if len(pts) >= 2:
+    walked = [(px, py) for px, py in pts if px < cur_x]
+    walked.append((cur_x, cur_y))
+    if len(walked) >= 2:
         # 已走面积（暖黄，裁剪到当前位置左侧）
         if r.time_bar_area:
             c.save()
             c.clipRect(skia.Rect.MakeLTRB(x0, y0 - k, cur_x, y1 + 1))
-            wa = skia.Path()
-            wa.moveTo(x0, y1)
-            for px, py in pts:
-                wa.lineTo(px, py)
+            wa = _quad_path(walked)
             wa.lineTo(cur_x, y1)
+            wa.lineTo(x0, y1)
             wa.close()
             a_alpha = min(255, int(round(
                 _pct_alpha(r.time_bar_area_alpha) * 1.6)))
@@ -875,13 +909,10 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
             c.restore()
 
         # 已走曲线
-        line = skia.Path()
-        line.moveTo(pts[0][0], pts[0][1])
-        for px, py in pts[1:]:
-            line.lineTo(px, py)
-        c.drawPath(line, _stroke(_c(tuple(r.time_bar_walk_color)),
-                                 max(1.0, r.time_bar_line_w * k),
-                                 skia.Paint.kRound_Cap))
+        c.drawPath(_quad_path(walked),
+                   _stroke(_c(tuple(r.time_bar_walk_color)),
+                           max(1.0, r.time_bar_line_w * k),
+                           skia.Paint.kRound_Cap))
 
     img = _to_pil(surf)
 
@@ -898,6 +929,7 @@ def render_time_elev_bar_rgba(r, idx_f: float, scale: float = 1.0):
                 mk.crop((left - mx, top - my, right - mx, bottom - my)),
                 (left, top))
     return img
+
 
 
 # ═══════════════════════ 心率卡 ═══════════════════════
