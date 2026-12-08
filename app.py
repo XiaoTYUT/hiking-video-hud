@@ -5452,10 +5452,33 @@ def main():
     import multiprocessing
     multiprocessing.freeze_support()   # 打包后多进程渲染子进程必需
     _setup_crash_log()
+    # 启动调试日志：定位打包版崩溃点
+    _log = Path(sys.executable).with_name("startup.log") if getattr(sys, "frozen", False) else Path("startup.log")
+    def _step(msg):
+        try:
+            with open(_log, "a", encoding="utf-8") as f:
+                f.write(msg + "\n")
+        except Exception:
+            pass
+    _step(f"--- 启动 {datetime.now()} ---")
+    # 打包后 Qt 平台插件路径修正：PyInstaller 把 plugins 放在 PyQt5/Qt5/plugins/，
+    # 但 Qt 默认从 PyQt5/Qt5/bin/platforms/ 找，不设环境变量会导致窗口创建失败
+    if getattr(sys, "frozen", False):
+        import os
+        _base = Path(getattr(sys, "_MEIPASS", ""))
+        _step(f"_MEIPASS={_base}")
+        _plugin_path = _base / "PyQt5" / "Qt5" / "plugins"
+        if _plugin_path.is_dir():
+            os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(_plugin_path / "platforms")
+            _step(f"QT_QPA_PLATFORM_PLUGIN_PATH={_plugin_path / 'platforms'}")
+    _step("创建 QApplication...")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    _step("QApplication 创建成功")
 
+    _step("弹出启动对话框...")
     mode, canvas = _choose_startup_mode()
+    _step(f"启动对话框返回: mode={mode} canvas={canvas}")
     if mode == "cancel":
         return
     if mode == "clip":
