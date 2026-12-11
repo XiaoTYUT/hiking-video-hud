@@ -1223,7 +1223,10 @@ class Renderer:
         self.trajectory_width: int = 16         # 轨迹基础线宽（未走段；已走段 = +1px）
         self.node_font_size: int = 41           # 关键节点名称字号（粗体）
         self.node_text_alpha_pct: float = 100.0  # 关键节点文字不透明度 0-100%
+        self.node_text_color: Tuple[int, int, int] = (255, 255, 255)  # 关键节点文字颜色
         self.node_radius: float = 8.0           # 关键节点圆点半径（px）
+        self.node_label_bg_color: Tuple[int, int, int] = (0, 0, 0)  # 关键节点标签胶囊底颜色
+        self.node_label_bg_alpha: float = 45.0   # 关键节点标签胶囊底不透明度 0-100%
         # 关键节点是否随轨迹一起缩放：False = 放大轨迹时节点圆点/字号保持不变
         # 默认 True 与旧工程表现一致（旧工程没有这个键，读出来仍是 True）
         self.node_scale_with_track: bool = True
@@ -1692,6 +1695,9 @@ class Renderer:
         # 兼容旧快照：补齐关键节点属性
         self.node_radius = getattr(self, "node_radius", 8.0)
         self.node_text_alpha_pct = getattr(self, "node_text_alpha_pct", 100.0)
+        self.node_text_color = getattr(self, "node_text_color", (255, 255, 255))
+        self.node_label_bg_color = getattr(self, "node_label_bg_color", (0, 0, 0))
+        self.node_label_bg_alpha = getattr(self, "node_label_bg_alpha", 45.0)
         self.position_style = getattr(self, "position_style", "donkey")
         self.position_size = getattr(self, "position_size", 48.0)
         # 兼容旧快照：补齐心率卡属性
@@ -1970,11 +1976,12 @@ class Renderer:
                 x0, y0 = tx - pad_x, ty - pad_y
                 x1, y1 = tx + tb + pad_x, ty + asc + desc + pad_y
                 bar_h = max(1.0, y1 - y0)
+                bg_alpha = _pct_alpha(self.node_label_bg_alpha)
                 c.drawRoundRect(skia.Rect.MakeLTRB(x0, y0, x1, y1),
                                 bar_h / 2.0, bar_h / 2.0,
-                                _fill(_c((0, 0, 0, int(round(115 * 0.6))))))
+                                _fill(_c(tuple(self.node_label_bg_color) + (bg_alpha,))))
                 _text(c, name, tx, ty, font_px,
-                      _c((255, 255, 255, text_a_export)))
+                      _c(tuple(self.node_text_color) + (text_a_export,)))
 
     def _paint_position_marker(self, img: Image.Image, idx: int,
                                projected, ss: int) -> None:

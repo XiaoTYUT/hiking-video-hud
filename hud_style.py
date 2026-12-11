@@ -39,6 +39,7 @@ STYLE_GROUPS = [
         ("trajectory_width", "线宽", "num", 2, 80, 1, 0),
         ("node_font_size", "节点字号", "num", 8, 140, 1, 0),
         ("node_text_alpha_pct", "节点文字不透明度", "num", 0, 100, 1, 0),
+        ("node_text_color", "节点文字颜色", "color"),
         ("node_radius", "节点大小", "num", 2, 60, 1, 0),
         ("node_scale_with_track", "节点随轨迹缩放", "bool"),
         ("position_style", "位置标记", "combo", ["dot", "donkey"]),
@@ -48,6 +49,8 @@ STYLE_GROUPS = [
         ("start_color", "起点颜色", "color"),
         ("end_color", "终点颜色", "color"),
         ("node_color", "节点颜色", "color"),
+        ("node_label_bg_color", "节点标签底色", "color"),
+        ("node_label_bg_alpha", "节点标签底不透明度", "num", 0, 100, 1, 0),
     ]),
     ("动态坡度仪", [
         ("show_slope_gauge", "显示坡度仪", "bool"),

@@ -3618,7 +3618,8 @@ class MainWindow(QMainWindow):
         if attr in ("start_color", "end_color"):
             self._refresh_start_end_dots()
         if attr in ("node_radius", "node_font_size", "node_text_alpha_pct",
-                    "node_color", "node_scale_with_track"):
+                    "node_text_color", "node_color", "node_scale_with_track",
+                    "node_label_bg_color", "node_label_bg_alpha"):
             self._rebuild_node_items()
         if attr in ("position_style", "position_size"):
             self._rebuild_position_preview()
@@ -3802,7 +3803,10 @@ class MainWindow(QMainWindow):
             bp.addRoundedRect(bar, bar.height() / 2, bar.height() / 2)
             bg = QGraphicsPathItem(bp, self.trajectory_item)
             bg.setPen(QPen(Qt.NoPen))
-            bg.setBrush(QBrush(QColor(0, 0, 0, 115)))
+            _bgc = getattr(self.renderer, "node_label_bg_color", (0, 0, 0))
+            _bga = int(round(float(getattr(self.renderer, "node_label_bg_alpha", 45.0))
+                              * 255.0 / 100.0))
+            bg.setBrush(QBrush(QColor(int(_bgc[0]), int(_bgc[1]), int(_bgc[2]), _bga)))
             bg.setAcceptedMouseButtons(Qt.NoButton)
             bg.setFlag(QGraphicsItem.ItemIsSelectable, False)
             # 白字（用文字项而非路径：文字项按屏幕分辨率栅格化，
@@ -3812,7 +3816,9 @@ class MainWindow(QMainWindow):
             label = QGraphicsSimpleTextItem(name, self.trajectory_item)
             label.setFont(f)
             label.setPen(QPen(Qt.NoPen))
-            label.setBrush(QBrush(QColor(255, 255, 255, max(0, min(255, alpha)))))
+            _tc = getattr(self.renderer, "node_text_color", (255, 255, 255))
+            label.setBrush(QBrush(QColor(int(_tc[0]), int(_tc[1]), int(_tc[2]),
+                                        max(0, min(255, alpha)))))
             # 对齐视频端文字左上角锚点（靠右：圆点右侧起排；靠左：右对齐到圆点左侧）
             lb = label.boundingRect()
             if side == NODE_SIDE_LEFT:
@@ -5032,6 +5038,8 @@ class MainWindow(QMainWindow):
                             if self.renderer else 8.0),
             "node_text_alpha_pct": (self.renderer.node_text_alpha_pct
                                     if self.renderer else 100.0),
+            "node_text_color": (list(self.renderer.node_text_color)
+                                if self.renderer else [255, 255, 255]),
             "node_scale_with_track": (self.renderer.node_scale_with_track
                                       if self.renderer else True),
             "position_style": (self.renderer.position_style
@@ -5040,6 +5048,10 @@ class MainWindow(QMainWindow):
                               if self.renderer else 48.0),
             "node_color": (list(self.renderer.node_color)
                            if self.renderer else [255, 200, 60]),
+            "node_label_bg_color": (list(self.renderer.node_label_bg_color)
+                                    if self.renderer else [0, 0, 0]),
+            "node_label_bg_alpha": (self.renderer.node_label_bg_alpha
+                                    if self.renderer else 45.0),
             "unvisited_color": (list(self.renderer.unvisited_color)
                                 if self.renderer else [180, 100, 255]),
             "visited_color": (list(self.renderer.visited_color)
